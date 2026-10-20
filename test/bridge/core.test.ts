@@ -25,6 +25,10 @@ import {
   computeInsertedValue,
   buildReadTextMessage,
   buildReadTextAck,
+  normalizeWorkspacePath,
+  buildWorkspaceMatchTargets,
+  pickWorkspaceMenuItem,
+  buildWorkspaceSwitchResultMessage,
 } from '../../bridge-client/lib/core.js';
 
 test('isAllowedExternalUrl 仅放行 http/https', () => {
@@ -378,4 +382,145 @@ test('isDuplicateOrSelectionClick 照抄 DSH 原生守卫（多击 / 未折叠�
   // detail 非数字（合成事件缺字段）：按 0 处理，不误拦
   assert.equal(isDuplicateOrSelectionClick({}, sel(false)), false);
   assert.equal(isDuplicateOrSelectionClick(null, sel(false)), false);
+});
+
+// ————— 工作区菜单两段式匹配（短名被长名劫持 bug 修复，v0.3.27）—————
+
+test('normalizeWorkspacePath 统一分隔符与尾斜杠', () => {
+  assert.equal(normalizeWorkspacePath('/a/b'), '/a/b');
+  assert.equal(normalizeWorkspacePath('/a/b/'), '/a/b');
+  assert.equal(normalizeWorkspacePath('\\a\\b'), '/a/b');
+  assert.equal(normalizeWorkspacePath('  /a/b  '), '/a/b');
+  assert.equal(normalizeWorkspacePath('/'), '/');
+  assert.equal(normalizeWorkspacePath(''), '');
+  assert.equal(normalizeWorkspacePath(null as unknown as string), '');
+});
+
+test('buildWorkspaceMatchTargets 目标按 全路径 > 父/名 > basename 排序', () => {
+  assert.deepEqual(buildWorkspaceMatchTargets('/Users/a/suansuan'), [
+    '/Users/a/suansuan',
+    'a/suansuan',
+    'suansuan',
+  ]);
+  // 根目录直属（无父级信息）：退化为纯 basename，单层目录仍可匹配
+  assert.deepEqual(buildWorkspaceMatchTargets('/suansuan'), ['/suansuan', 'suansuan']);
+  // Windows 形态同样成立
+  assert.deepEqual(buildWorkspaceMatchTargets('C:\\ws\\suansuan\\'), ['C:/ws/suansuan', 'ws/suansuan', 'suansuan']);
+  assert.deepEqual(buildWorkspaceMatchTargets(''), []);
+});
+
+test('pickWorkspaceMenuItem 精确优先：长名排在短名之前时仍点中短名（本 bug 的验收口径）', () => {
+  // DSH 菜单按最近使用排序：suansuan-hot-fix 渲染在 suansuan 之前
+  const items = [{ text: 'suansuan-hot-fix' }, { text: 'suansuan' }];
+  const hit = pickWorkspaceMenuItem(items, '/Users/arming/Documents/develop/tools/suansuan');
+  assert.ok(hit, '应命中');
+  assert.equal(hit.index, 1, '必须点 suansuan，不得被 suansuan-hot-fix 劫持');
+  assert.equal(hit.text, 'suansuan');
+  // 反向口径：目标是长名、长名排在短名之前 → 精确段仍优先命中长名
+  const hit2 = pickWorkspaceMenuItem([{ text: 'suansuan-hot-fix' }, { text: 'suansuan' }], '/ws/suansuan-hot-fix');
+  assert.equal(hit2?.index, 0, '精确匹配优先，不因短名在前就选短名');
+});
+
+test('pickWorkspaceMenuItem 精确匹配支持全路径 label 与大小写差异', () => {
+  const hit1 = pickWorkspaceMenuItem([{ text: '/Users/a/other' }, { text: '/Users/a/suansuan' }], '/Users/a/suansuan');
+  assert.ok(hit1, '应命中');
+  assert.equal(hit1.index, 1);
+  // ② 大小写不敏感（macOS 文件系统语义）
+  assert.equal(pickWorkspaceMenuItem([{ text: 'Suansuan' }], '/a/Suansuan')?.index, 0);
+  // ③ 分隔符 / 尾斜杠差异不敏感
+  assert.equal(pickWorkspaceMenuItem([{ text: '/a/b/' }], '/a/b')?.index, 0);
+});
+
+test('pickWorkspaceMenuItem 父目录一级消歧：同名不同目录点对的那一个', () => {
+  const items = [{ text: 'b/suansuan' }, { text: 'a/suansuan' }];
+  // 两个 label 都以 basename 命中，但只有 a/suansuan 精确等于「父目录/名字」目标
+  assert.equal(pickWorkspaceMenuItem(items, '/ws/a/suansuan')?.index, 1);
+  assert.equal(pickWorkspaceMenuItem(items, '/ws/b/suansuan')?.index, 0);
+});
+
+test('pickWorkspaceMenuItem 边界感知回退：无精确命中时也不允许前缀劫持', () => {
+  // 当前目录 /ws/suansuan，菜单只有 /ws/suansuan-hot-fix 与 /ws/suansuan-fix：不得误点
+  const items = [{ text: 'suansuan-hot-fix' }, { text: 'suansuan-fix' }];
+  assert.equal(pickWorkspaceMenuItem(items, '/ws/suansuan'), null, '短名不得命中任何长名');
+  // 反向：目录是长名，菜单含短名 + 长名 → 第二段命中长名（hyphen 不切词，整名完整相等）
+  const hit = pickWorkspaceMenuItem([{ text: 'suansuan' }, { text: 'suansuan-hot-fix' }], '/ws/suansuan-hot-fix');
+  assert.ok(hit, '应命中');
+  assert.equal(hit?.index, 1, '必须点 suansuan-hot-fix');
+});
+
+test('pickWorkspaceMenuItem 边界感知回退：路径后缀与多词 label 仍可用', () => {
+  // label 形如 `foo/suansuan`（前端拼接了额外层级）→ 路径后缀回退命中（label 后缀 /suansuan）
+  assert.equal(pickWorkspaceMenuItem([{ text: 'foo/suansuan' }], '/ws/suansuan')?.index, 0);
+  // label 形如 `WS suansuan dev`（多词）→ 词边界完整段命中
+  assert.equal(pickWorkspaceMenuItem([{ text: 'WS suansuan dev' }], '/ws/suansuan')?.index, 0);
+  // label 形如 `suansuan-hot-fix`、目标是 `suansuan` → hyphen 不切词，不得命中（禁止前缀劫持）
+  assert.equal(pickWorkspaceMenuItem([{ text: 'suansuan-hot-fix' }], '/ws/suansuan'), null, '连字符不得作为切词边界');
+  // label 形如 `/Users/ws/suansuan-hot-fix`、目标是 `ws/suansuan` → 路径后缀必须整段匹配，不得劫持
+  assert.equal(pickWorkspaceMenuItem([{ text: '/Users/ws/suansuan-hot-fix' }], '/ws/suansuan'), null, '路径后缀不得被更长的尾段劫持');
+});
+
+test('pickWorkspaceMenuItem 无候选 / 无路径 / 无命中均安全返回 null', () => {
+  assert.equal(pickWorkspaceMenuItem([], '/a/b'), null);
+  assert.equal(pickWorkspaceMenuItem([{ text: 'a' }], ''), null);
+  assert.equal(pickWorkspaceMenuItem([{ text: 'a' }], null as unknown as string), null);
+  assert.equal(pickWorkspaceMenuItem([{ text: 'zzz' }], '/a/b'), null);
+  assert.equal(pickWorkspaceMenuItem([{ text: '' }, { text: '   ' }], '/a/b'), null, '空文本不得命中');
+});
+
+test('pickWorkspaceMenuItem 全量扫描后再决定：同优先级多个精确命中取菜单中先出现者', () => {
+  // 两个 label 都精确等于 basename 目标（前端重复渲染）→ 取 DOM 顺序第一个，行为稳定
+  const hit = pickWorkspaceMenuItem([{ text: 'x' }, { text: 'suansuan' }, { text: 'suansuan' }], '/ws/suansuan');
+  assert.equal(hit?.index, 1);
+});
+
+// ————— 工作区切换结果消息（方案 B：bridgeWorkspaceSwitchResult，v0.3.27）—————
+
+test('buildWorkspaceSwitchResultMessage：API 成功态携带全部字段', () => {
+  assert.deepEqual(buildWorkspaceSwitchResultMessage({ via: 'api', ok: true, workspaceId: 'ws-1' }), {
+    kind: 'bridgeWorkspaceSwitchResult',
+    via: 'api',
+    workspaceId: 'ws-1',
+    ok: true,
+  });
+});
+
+test('buildWorkspaceSwitchResultMessage：失败态带 reason/error，可观测可排障', () => {
+  assert.deepEqual(buildWorkspaceSwitchResultMessage({
+    via: 'api', ok: false, workspaceId: 'ws-1', reason: 'api-error', error: 'unknown workspace ws-1',
+  }), {
+    kind: 'bridgeWorkspaceSwitchResult',
+    via: 'api',
+    workspaceId: 'ws-1',
+    ok: false,
+    reason: 'api-error',
+    error: 'unknown workspace ws-1',
+  });
+});
+
+test('buildWorkspaceSwitchResultMessage：DOM unknown 不得冒充成功（ok===undefined 省略字段）', () => {
+  const msg = buildWorkspaceSwitchResultMessage({ via: 'dom', workspaceId: 'ws-1', ok: undefined, reason: 'dom-unknown' });
+  assert.deepEqual(msg, {
+    kind: 'bridgeWorkspaceSwitchResult',
+    via: 'dom',
+    workspaceId: 'ws-1',
+    reason: 'dom-unknown',
+  });
+  // 省略而非写 false/true：宿主侧据此区分「判定不了」与「确定失败/成功」
+  assert.ok(!('ok' in msg), 'ok===undefined 时必须完全省略该字段，不得冒充任何布尔值');
+});
+
+test('buildWorkspaceSwitchResultMessage：M2 无 id 场景 via=none', () => {
+  assert.deepEqual(buildWorkspaceSwitchResultMessage({ via: 'none', ok: false, workspaceId: '', reason: 'no-id' }), {
+    kind: 'bridgeWorkspaceSwitchResult',
+    via: 'none',
+    workspaceId: '',
+    ok: false,
+    reason: 'no-id',
+  });
+});
+
+test('buildWorkspaceSwitchResultMessage：可选字段缺省时不出现（消息面最小化）', () => {
+  const msg = buildWorkspaceSwitchResultMessage({ via: 'dom', ok: true, workspaceId: 'ws-9' });
+  assert.deepEqual(msg, { kind: 'bridgeWorkspaceSwitchResult', via: 'dom', workspaceId: 'ws-9', ok: true });
+  assert.ok(!('reason' in msg) && !('error' in msg));
 });

@@ -70,8 +70,34 @@ test('readyPage 握手脚本包含上行 bridgeHello 发送', () => {
   // iframe load 后向 iframe 发送 bridgeHello 握手消息（携带 token）
   assert.ok(html.includes("kind: 'bridgeHello'"), 'load 后应发送 bridgeHello');
   assert.ok(html.includes('token: TOKEN'), '握手消息应携带 token');
-  // 不应再包含下行 syncWorkspace 转发逻辑（工作区同步已移除）
-  assert.ok(!html.includes('syncWorkspace'), '脚本不应包含 syncWorkspace 下行转发');
+});
+
+test('readyPage 握手脚本包含 workspaceSwitch 模式位下发（v0.3.27 方案 B）', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  // 模式位随 hello 下发（auto/api/dom），未指定默认 auto
+  assert.ok(html.includes('WORKSPACE_SWITCH'), '脚本应定义 WORKSPACE_SWITCH 常量');
+  assert.ok(html.includes('workspaceSwitch: WORKSPACE_SWITCH'), 'hello 消息应携带 workspaceSwitch 模式位');
+  assert.ok(html.includes('WORKSPACE_SWITCH = "auto"'), '未指定时应默认 auto');
+  const dom = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true, workspaceSwitch: 'dom' });
+  assert.ok(dom.includes('WORKSPACE_SWITCH = "dom"'), 'dom 模式应下发给页面侧');
+});
+
+test('readyPage 握手脚本转发 bridgeCaps 上行消息（v0.3.27 方案 B）', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  // 上行：iframe 的 bridgeCaps（uiWorkspace apply 挂载时补发）→ vscode.postMessage(bridgeCaps)
+  assert.ok(html.includes("kind === 'bridgeCaps'"), '应识别 iframe 的 bridgeCaps 上行消息');
+  assert.ok(html.includes('Array.isArray(d.caps)'), 'bridgeCaps 转发前须校验 caps 为数组');
+  assert.ok(html.includes("type: 'bridgeCaps'"), '应向扩展宿主发送 bridgeCaps');
+});
+
+test('readyPage 握手脚本转发 bridgeWorkspaceSwitchResult 上行消息（v0.3.27 方案 B）', () => {
+  const html = readyPage('http://127.0.0.1:3080/', ctx(), { token: 'tok123', enabled: true });
+  // 上行：iframe 的 bridgeWorkspaceSwitchResult（API/DOM 两条路径都回传）→ 扩展侧仅观测
+  assert.ok(html.includes("kind === 'bridgeWorkspaceSwitchResult'"), '应识别切换结果上行消息');
+  assert.ok(html.includes('d.via === \'api\''), 'via 字段须限定 api/dom/none');
+  assert.ok(html.includes("type: 'bridgeWorkspaceSwitchResult'"), '应向扩展宿主发送切换结果');
+  // ok 缺省（DOM unknown）必须原样透传，不得被补成 false 冒充失败
+  assert.ok(html.includes('ok: d.ok'), '切换结果应原样透传 ok（含 undefined）');
 });
 
 test('readyPage 握手脚本包含剪贴板桥接的上下行转发', () => {

@@ -71,6 +71,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     private onSyncWorkspace?: () => void,
     private dshPathBases: () => { sessionCwds: readonly string[]; workspacePaths: readonly string[] } =
       () => ({ sessionCwds: [], workspacePaths: [] }),
+    private workspaceSwitch: () => 'auto' | 'api' | 'dom' = () => 'auto',
   ) {
     // 订阅状态变化，重绘面板（iframe 与占位页由状态驱动，无白屏路径）
     manager.onChange(() => void this.handleStateChange());
@@ -209,6 +210,18 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         if (msg.ok) {
           try { this.onSyncWorkspace?.(); } catch { /* sync failure must not break handshake flow */ }
         }
+        break;
+      case 'bridgeCaps':
+        // 桥接能力声明（方案 B：uiWorkspace apply 挂载时补发）：仅记录 API 可用性，不做决策
+        console.log(`[dsh] bridge caps: ${msg.caps.join(',')}`);
+        break;
+      case 'bridgeWorkspaceSwitchResult':
+        // 工作区切换结果（方案 B：API/DOM 两条路径都回传）：仅观测记录，不做重试决策。
+        // ok===undefined 表示页面侧 DOM 三态不可判定（unknown），不得当作成功。
+        console.log(
+          `[dsh] workspace switch result: via=${msg.via} workspaceId=${msg.workspaceId} ok=${String(msg.ok)}` +
+          `${msg.reason ? ` reason=${msg.reason}` : ''}${msg.error ? ` error=${msg.error}` : ''}`,
+        );
         break;
       case 'reloadPage':
         // 页面加载异常提示条「重新加载页面」：重渲染 = iframe 重载（DSH 页面重新引导并再次握手）
@@ -399,6 +412,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
                 enabled: this.bridgeEnabled(),
                 imageFallback: this.imageFallback(),
                 shortcuts: this.shortcuts(),
+                workspaceSwitch: this.workspaceSwitch(),
               }, t);
             } else if (hasToken) {
               html = connectingPage(t, ctx);
@@ -414,6 +428,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
                 enabled: this.bridgeEnabled(),
                 imageFallback: this.imageFallback(),
                 shortcuts: this.shortcuts(),
+                workspaceSwitch: this.workspaceSwitch(),
               }, t);
             }
           }

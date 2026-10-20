@@ -36,12 +36,15 @@ window.__ModuleLoader__.load({
 
     // —— 工作区界面切换（防御式）：打开工作区下拉→按目录名匹配工作区项→点击，让界面激活当前工作区。
     // 全程 try/catch + 找不到就静默放弃，绝不抛异常、不影响前端。 ——
+    // 匹配算法在 core.js 的 pickWorkspaceMenuItem（两段式：精确优先 + 边界感知回退），
+    // 本函数只负责 DOM：取候选文本、按返回下标点击。禁止在此处内联匹配逻辑，
+    // 否则生产运行逻辑与单测验证逻辑会再次分叉（本 bug 的逃逸原因正是无单测）。
+    // 注意：本函数是 A（短期修复）的产物，已冻结；调用方一律经由 domSwitchWorkspace
+    //      薄适配（§2.6 契约）使用，不得直接依赖本函数的内部行为。
     function activateWorkspaceInUi() {
       try {
         const p = String(bridgeWorkspacePath || "").trim();
-        const targetName = p.replace(/^.*[\\/]/g, "").trim();
-        const targets = [targetName, p].filter(Boolean);
-        if (targets.length === 0) return;
+        if (p === "") return;
         const btn = document.querySelector('[aria-label="选择工作区"]') || document.querySelector('.pXSMma_workspace');
         if (!btn) return;
         const openMenu = () => { if (btn.getAttribute("aria-expanded") !== "true") btn.click(); };
@@ -52,15 +55,194 @@ window.__ModuleLoader__.load({
           try {
             openMenu(); // 每轮确保下拉仍展开（避免被其它交互关闭后漏匹配）
             const itemBtns = document.querySelectorAll('button[role="menuitem"]');
+            const candidates = [];
             for (const b of itemBtns) {
               const lbl = b.querySelector('[class*="_itemLabel"]') || b;
-              const t = String(lbl.textContent || "").trim();
-              if (targets.some((s) => t === s || t.includes(s))) { b.click(); clearInterval(timer); return; }
+              candidates.push({ el: b, text: String(lbl.textContent || "").trim() });
+            }
+            // 全量扫描后再决定点哪个：精确优先，杜绝 `suansuan` 被 `suansuan-hot-fix` 劫持
+            const hit = pickWorkspaceMenuItem(candidates, p);
+            if (hit) {
+              candidates[hit.index].el.click();
+              console.log("[dsh-vscode-bridge] 已切换工作区菜单项: " + hit.text);
+              clearInterval(timer);
+              return;
             }
             if (tries >= 50) clearInterval(timer); // 约 5s 上限
           } catch { clearInterval(timer); }
         }, 100);
       } catch { /* 静默失败，绝不抛异常 */ }
+    }
+
+    // —— DOM 回退入口（§2.6 冻结契约，方案 B 薄适配层；不改 A 的匹配逻辑）——
+    // A 的 activateWorkspaceInUi 是"触发即返回、结果不可判定"的异步轮询（100ms×50 次
+    // ≈5s 上限）：它不返回值、不区分"没找到/超时/异常"，且静默吞掉一切——直接用它无法
+    // 支撑 §2.5"仅明确失败才补 API"（静默=未知=永不补切=漏切）。本适配层在 **不改 A**
+    // 的前提下把 DOM 路径投影为三态：
+    //   succeeded — 菜单当前已含可点击的目标项（A 的下一轮轮询必然命中并点击）
+    //   failed    — 可确定不会产生点击：路径为空 / 无 document / 无工作区按钮 /
+    //               菜单已展开但不含目标项（A 再轮询也只会在同一菜单上空转）
+    //   unknown   — 不可判定：菜单尚未渲染出任何工作区项（可能延迟渲染），
+    //               或适配层自身被异常打断（宁可不切，§2.5）
+    // 契约（冻结）：① 同步返回（不返回 Promise）；② 失败显式；③ 自身绝不抛异常；
+    //              ④ 无跨调用状态。
+    // 实现说明：判定用"同步探测"——以与 A 同形的选择器收集候选，交给 A 同款的冻结
+    // 纯函数 pickWorkspaceMenuItem 匹配（**不复制匹配逻辑**，只镜像 DOM 收集），命中则
+    // 把点击交回 A 执行（DOM 自动化仍由 A 落地）；未命中且菜单已展开 → 明确 failed；
+    // 菜单未渲染 → unknown 并仍交给 A 的 5s 轮询兜底（延迟渲染时由它补点）。
+    // 为什么不能"等 A 跑完再判定"：A 靠 setInterval 轮询，而同步等待会阻塞同一线程，
+    // 轮询回调永远得不到执行（忙等 5.2s 后必然误判 failed）——只能同步探测。
+    function domSwitchWorkspace(target) {
+      try {
+        const path = String((target && target.workspacePath) || "").trim();
+        if (path === "") return { outcome: "failed", reason: "empty-path" };
+        if (typeof document === "undefined" || !document || typeof document.querySelector !== "function") {
+          return { outcome: "failed", reason: "no-document" };
+        }
+        const btn = document.querySelector('[aria-label="选择工作区"]') || document.querySelector(".pXSMma_workspace");
+        if (!btn) return { outcome: "failed", reason: "no-workspace-button" };
+        if (btn.getAttribute("aria-expanded") !== "true") btn.click(); // 与 A 的 openMenu 同形：确保下拉展开
+        const itemBtns = document.querySelectorAll('button[role="menuitem"]');
+        const candidates = [];
+        for (const b of itemBtns) {
+          const lbl = b.querySelector('[class*="_itemLabel"]') || b;
+          candidates.push({ el: b, text: String(lbl.textContent || "").trim() });
+        }
+        const hit = pickWorkspaceMenuItem(candidates, path); // A 同款冻结匹配逻辑（不复制）
+        if (hit) {
+          // 生产不变量：target.workspacePath 即 bridgeWorkspacePath（doDomSwitch 传入），
+          // A 的下一轮轮询必然命中同一项——点击交回 A 执行，本层只负责判定。
+          activateWorkspaceInUi();
+          return { outcome: "succeeded", matchedLabel: hit.text };
+        }
+        if (candidates.length === 0) {
+          // 菜单还没渲染出任何工作区项：A 的轮询可能稍后命中（延迟渲染），交给它兜底
+          activateWorkspaceInUi();
+          return { outcome: "unknown", reason: "dom-menu-unsettled" };
+        }
+        // 菜单已展开但不含目标项：A 再轮询也只会在同一菜单上空转 → 确定不会点击
+        return { outcome: "failed", reason: "dom-no-match" };
+      } catch (error) {
+        // 契约③：异常绝不外抛，转 unknown（不可判定）
+        return { outcome: "unknown", reason: "adapter-threw", error: String((error && error.message) || error) };
+      }
+    }
+
+    // 测试/观测锚点：apply 成功置 true、失败置 false；未 apply 前显式为 false（§3.3）。
+    // 在工厂体根部即置初值，保证任何时刻读取都得到布尔（不是 undefined）。
+    if (typeof window !== "undefined") window.__dshVscodeBridgeApiReady = false;
+    // 测试句柄（仅单测引用）：让测试能直接核验 §2.6 契约（同步返回/三态/不抛异常）。
+    // 生产路径不读取该字段；存在与否不影响任何运行时行为。
+    if (typeof window !== "undefined") window.__dshTestDomSwitch = domSwitchWorkspace;
+
+    // —— 工作区切换路径状态（方案 B：API 优先 + DOM 回退）——
+    // mode：扩展经 bridgeHello/bridgeSyncWorkspace 下发的 dsh.bridge.workspaceSwitch
+    //       （auto 默认 / api 强制 API / dom 强制 DOM），供排障时固定路径。
+    let workspaceSwitchMode = "auto";
+    // apiReady：uiWorkspace 服务已就绪（apply 挂载）——由 exports.apply 置位，单次置位防重入。
+    let apiReady = false;
+    // uiWorkspaceRef：apply 时收到的 ctx.uiWorkspace（只存引用，调用形态见 §2.2）。
+    let uiWorkspaceRef = null;
+    // pendingWorkspaceId / domOutcome：同步消息早于 apply 到达时的现场（§2.5 补切规则输入）。
+    let pendingWorkspaceId = "";
+    let domOutcome = null; // null=未走过 DOM | "succeeded" | "failed" | "unknown"
+    // lastActivatedWorkspaceId：去重（§2.5）——同一 id 已有非 failed 结果即跳过。
+    let lastActivatedWorkspaceId = "";
+    let lastActivatedOk = null; // 上一次该 id 的结果是否"非 failed"（succeeded/unknown 都算已处理）
+    // switchOutcome：最近一次切换的结果摘要（日志/回传用）。
+    let switchOutcome = { via: "none", ok: false, reason: "not-attempted" };
+
+    // 向扩展回传切换结果（仅观测，扩展不做重试决策）
+    function reportSwitchResult(result) {
+      switchOutcome = { via: result.via, workspaceId: result.workspaceId, ...(result.ok !== undefined ? { ok: result.ok } : {}), ...(result.reason !== undefined ? { reason: result.reason } : {}) };
+      try {
+        parent.postMessage(buildWorkspaceSwitchResultMessage(result), "*");
+      } catch { /* 回传失败不影响主流程 */ }
+    }
+
+    // API 路径：ctx.uiWorkspace.openWorkspace(workspaceId) —— 只传第一参（§2.2）。
+    // 绝不传第三参：reuse 非 undefined 会走 blank 复用分支（依赖会话列表快照），
+    // 与官方手工点击（只传 beforeOpen 或不传）行为不一致，且引入会话膨胀回归。
+    async function doApiSwitch(workspaceId) {
+      const openWorkspace = uiWorkspaceRef && typeof uiWorkspaceRef.openWorkspace === "function"
+        ? uiWorkspaceRef.openWorkspace
+        : null;
+      if (!openWorkspace) {
+        // 服务就绪但 API 形状意外（DSH 演进）：按失败处理并一次性回退 DOM
+        console.warn("[dsh-vscode-bridge] workspace switch via api: uiWorkspace.openWorkspace 不可用");
+        reportSwitchResult({ via: "api", ok: false, workspaceId, reason: "api-unavailable" });
+        return false;
+      }
+      try {
+        console.log("[dsh-vscode-bridge] workspace switch via api: id=" + workspaceId);
+        await openWorkspace.call(uiWorkspaceRef, workspaceId);
+        console.log("[dsh-vscode-bridge] workspace switch via api: done id=" + workspaceId);
+        reportSwitchResult({ via: "api", ok: true, workspaceId });
+        return true;
+      } catch (error) {
+        // reject（如 unknown workspace）：记 warn + 一次性 DOM 回退（§2.2）
+        console.warn("[dsh-vscode-bridge] workspace switch via api failed: id=" + workspaceId + " reason=" + String((error && error.message) || error));
+        reportSwitchResult({ via: "api", ok: false, workspaceId, reason: "api-error", error: String((error && error.message) || error) });
+        return false;
+      }
+    }
+
+    // DOM 路径：经 §2.6 契约入口，三态回传（unknown 不冒充成功）
+    function doDomSwitch(workspaceId) {
+      const target = { workspaceId, workspacePath: bridgeWorkspacePath };
+      const outcome = domSwitchWorkspace(target);
+      domOutcome = outcome.outcome;
+      reportSwitchResult({
+        via: "dom",
+        workspaceId,
+        ok: outcome.outcome === "succeeded" ? true : outcome.outcome === "failed" ? false : undefined,
+        reason: outcome.outcome === "succeeded" ? undefined : outcome.outcome === "failed" ? "dom-failed" : "dom-unknown",
+      });
+      return outcome;
+    }
+
+    // 统一分发（§2.2）：API 优先；服务未就绪立即 DOM；API 失败一次性回退 DOM。
+    async function activateWorkspace() {
+      const workspaceId = bridgeWorkspaceId;
+      if (workspaceId === "") {
+        // M2：无 id 不切换不猜测（不得退回按目录名找的旧行为）
+        console.warn("[dsh-vscode-bridge] workspace switch skipped: no workspaceId");
+        switchOutcome = { via: "none", ok: false, reason: "no-id" };
+        reportSwitchResult({ via: "none", ok: false, workspaceId: "", reason: "no-id" });
+        return;
+      }
+      // 去重（§2.5）：该 id 已有非 failed 结果 → 跳过；failed 允许重试
+      if (workspaceId === lastActivatedWorkspaceId && lastActivatedOk === true) {
+        console.log("[dsh-vscode-bridge] workspace switch skipped (dedup): id=" + workspaceId);
+        return;
+      }
+      // 模式开关：dom 强制 DOM（排障用）
+      if (workspaceSwitchMode === "dom") {
+        console.log("[dsh-vscode-bridge] workspace switch forced dom by config: id=" + workspaceId);
+        doDomSwitch(workspaceId);
+        lastActivatedWorkspaceId = workspaceId;
+        lastActivatedOk = domOutcome === "failed" ? false : true;
+        return;
+      }
+      if (apiReady && workspaceSwitchMode !== "dom") {
+        // API 路径：成功即终态；失败一次性回退 DOM（DOM 是终态，之后不再补 API）
+        const ok = await doApiSwitch(workspaceId);
+        lastActivatedWorkspaceId = workspaceId;
+        if (ok) {
+          lastActivatedOk = true;
+          domOutcome = "succeeded"; // 视为已切换，防 apply 补切
+          return;
+        }
+        lastActivatedOk = false; // failed：允许下一次下发重试
+        console.log("[dsh-vscode-bridge] workspace switch fallback to dom: id=" + workspaceId);
+        doDomSwitch(workspaceId);
+        lastActivatedOk = domOutcome === "failed" ? false : true;
+        return;
+      }
+      // 服务未就绪：立即 DOM（不等待），记录三态供 apply 补切判定
+      doDomSwitch(workspaceId);
+      lastActivatedWorkspaceId = workspaceId;
+      lastActivatedOk = domOutcome === "failed" ? false : true;
     }
 
 
@@ -84,7 +266,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.3.26";
+    const BRIDGE_VERSION = "0.3.27";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -623,6 +805,10 @@ window.__ModuleLoader__.load({
         imageFallbackEnabled = d.imageFallback === true; // v0.3.0：非视觉模型图片降级开关（随 hello 下发）
         // v0.3.2：快捷键桥接映射随 hello 下发（{ 组合键: 命令 id }），决定 keydown 拦截哪些组合键
         if (d.shortcuts && typeof d.shortcuts === "object") bridgeShortcuts = d.shortcuts;
+        // 方案 B：工作区切换模式位（dsh.bridge.workspaceSwitch：auto/api/dom）随 hello 下发
+        if (typeof d.workspaceSwitch === "string" && (d.workspaceSwitch === "auto" || d.workspaceSwitch === "api" || d.workspaceSwitch === "dom")) {
+          workspaceSwitchMode = d.workspaceSwitch;
+        }
         // 诊断日志：页面可据此确认握手成功与降级开关状态（排查“图片上传不生效”用）
         console.log("[dsh-vscode-bridge] handshake ok, v" + BRIDGE_VERSION + ", imageFallback=" + imageFallbackEnabled + ", shortcuts=" + Object.keys(bridgeShortcuts).length);
         // 附件图片捕获已由工厂期常驻绑定（bindImageCapture），此处仅刷新开关即可生效
@@ -655,8 +841,14 @@ window.__ModuleLoader__.load({
       if (d.kind === "bridgeSyncWorkspace" && typeof d.workspaceId === "string" && d.workspaceId !== "") {
         bridgeWorkspaceId = d.workspaceId;
         bridgeWorkspacePath = typeof d.workspacePath === "string" ? d.workspacePath : "";
-        console.log("[dsh-vscode-bridge] bridgeSyncWorkspace received @ " + Date.now() + " id=" + bridgeWorkspaceId + " path=" + bridgeWorkspacePath);
-        activateWorkspaceInUi();
+        // 模式位也可能随同步消息刷新（配置热更新路径）
+        if (typeof d.workspaceSwitch === "string" && (d.workspaceSwitch === "auto" || d.workspaceSwitch === "api" || d.workspaceSwitch === "dom")) {
+          workspaceSwitchMode = d.workspaceSwitch;
+        }
+        console.log("[dsh-vscode-bridge] bridgeSyncWorkspace received @ " + Date.now() + " id=" + bridgeWorkspaceId + " path=" + bridgeWorkspacePath + " mode=" + workspaceSwitchMode + " apiReady=" + apiReady);
+        // 记录补切现场（§2.5）：apply 就绪时据此判断是否补一次 API
+        pendingWorkspaceId = bridgeWorkspaceId;
+        void activateWorkspace();
         return;
       }
     }
@@ -927,8 +1119,41 @@ window.__ModuleLoader__.load({
     }, true);
     window.addEventListener("blur", hideMenu);
     window.addEventListener("scroll", hideMenu, true);
-    // cordis 插件约定：apply 挂载点（本桥接无需额外挂载，保留占位以符合插件契约）
-    exports.apply = () => {};
+    // —— cordis 插件契约：apply 挂载点 ——
+    // inject 声明 uiWorkspace（exports.inject，见文件尾部）：服务存在时 apply 运行（API 可用）；
+    // 服务不存在时 apply 永不运行，所有切换自然走 DOM（§3.1 探测链）。
+    // apply 体内全 try/catch（§4.3）：绝不让异常冒泡影响 cordis fiber。
+    exports.apply = (ctx) => {
+      try {
+        uiWorkspaceRef = ctx && typeof ctx.uiWorkspace !== "undefined" ? ctx.uiWorkspace : null;
+        apiReady = true;
+        window.__dshVscodeBridgeApiReady = true; // §3.3 观测锚点
+        console.log("[dsh-vscode-bridge] uiWorkspace ready (apply), mode=" + workspaceSwitchMode);
+        // 能力补发（§2.3）：服务可能晚于握手就绪，此时补一条 caps 让扩展日志知道路径已升级
+        try {
+          parent.postMessage({ kind: "bridgeCaps", caps: ["uiWorkspace"] }, "*");
+        } catch { /* 回传失败不影响主流程 */ }
+        // 补切（§2.5 唯一权威）：仅当 DOM 明确失败且 pendingWorkspaceId 仍在，才补一次 API；
+        // succeeded/unknown 一律不补（宁可不切、不可双切）。
+        if (pendingWorkspaceId && domOutcome === "failed" && workspaceSwitchMode !== "dom") {
+          const compensateId = pendingWorkspaceId;
+          // 补切认领后立即清空 pending：防止未来新增 apply 调用点或 HMR 重入导致对同一 id 重复补切
+          pendingWorkspaceId = "";
+          console.log("[dsh-vscode-bridge] workspace switch compensate via api: id=" + compensateId);
+          void doApiSwitch(compensateId).then((ok) => {
+            lastActivatedWorkspaceId = compensateId;
+            lastActivatedOk = ok;
+          });
+        }
+      } catch (error) {
+        // §4.3：apply 绝不冒泡；置 apiReady=false 让后续切换继续走 DOM 兜底
+        apiReady = false;
+        window.__dshVscodeBridgeApiReady = false;
+        console.warn("[dsh-vscode-bridge] apply failed, fallback to dom: " + String((error && error.message) || error));
+      }
+    };
+    // 服务级依赖声明：uiWorkspace 存在才 apply；缺失时 fiber PENDING（仅 warning，不阻塞启动）
+    exports.inject = ["uiWorkspace"];
     return module.exports;
   }
 });

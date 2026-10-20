@@ -26,6 +26,8 @@ export type PanelMessage =
   | { type: 'bridgeDeleteImagesAck'; requestId: string; ok: boolean }
   | { type: 'bridgeSyncWorkspace'; workspaceId: string; workspacePath?: string }
   | { type: 'bridgeShortcut'; combo: string; key?: string; code?: string }
+  | { type: 'bridgeCaps'; caps: string[] }
+  | { type: 'bridgeWorkspaceSwitchResult'; workspaceId: string; via: 'api' | 'dom' | 'none'; ok?: boolean; reason?: string; error?: string }
   | { type: 'reloadPage' }
   | { type: 'retryBridgeInstall' };
 
@@ -113,12 +115,14 @@ function troubleBar(t: T): string {
  * @param allowedOrigin 允许的消息来源 origin（由 DSH 页面地址推导，如 http://127.0.0.1:3080）
  * @param imageFallback 非视觉模型图片降级开关（随 hello 下发）
  * @param shortcuts 桥接快捷键映射（v0.3.2：组合键 → VS Code 命令 id，随 hello 下发供 iframe 拦截）
+ * @param workspaceSwitch 工作区切换路径模式（v0.3.27：auto/api/dom，随 hello 下发供 iframe 屏蔽对应路径）
  */
 function bridgeHandshakeScript(
   token: string,
   allowedOrigin: string,
   imageFallback: boolean,
   shortcuts: Record<string, string>,
+  workspaceSwitch: 'auto' | 'api' | 'dom' = 'auto',
 ): string {
   // 快捷键映射含反引号键（'cmd+`'）：JSON 内嵌进外层模板字符串会提前终止模板字面量，
   // 因此把反引号与 ${ 转义为 \uXXXX 序列（浏览器解析后还原，语义不变）
@@ -133,6 +137,7 @@ if (iframeEl) {
   const ALLOWED_ORIGIN = ${JSON.stringify(allowedOrigin)};
   const IMAGE_FALLBACK = ${JSON.stringify(imageFallback)}; // v0.3.0：非视觉模型图片降级开关
   const SHORTCUTS = ${shortcutsJson}; // v0.3.2：桥接快捷键映射（组合键 → VS Code 命令 id）
+  const WORKSPACE_SWITCH = ${JSON.stringify(workspaceSwitch)}; // v0.3.27：工作区切换路径（auto/api/dom）
   let bridgeAcked = false;
   window.addEventListener('message', (e) => {
     const d = e.data;
@@ -225,6 +230,29 @@ if (iframeEl) {
         ...(typeof d.key === 'string' ? { key: d.key } : {}),
         ...(typeof d.code === 'string' ? { code: d.code } : {}),
       });
+      return;
+    }
+    // 桥接能力声明：uiWorkspace 服务 apply 挂载时补发，供扩展侧记录 API 可用性（仅观测，不做决策）
+    if (d && d.kind === 'bridgeCaps' && Array.isArray(d.caps)) {
+      vscode.postMessage({ type: 'bridgeCaps', caps: d.caps });
+      return;
+    }
+    // 工作区切换结果：iframe 内 API/DOM 两条路径都回传，仅扩展侧记录（不做重试决策）
+    if (
+      d && d.kind === 'bridgeWorkspaceSwitchResult' &&
+      typeof d.workspaceId === 'string' &&
+      (d.via === 'api' || d.via === 'dom' || d.via === 'none') &&
+      (d.ok === undefined || typeof d.ok === 'boolean')
+    ) {
+      vscode.postMessage({
+        type: 'bridgeWorkspaceSwitchResult',
+        workspaceId: d.workspaceId,
+        via: d.via,
+        ok: d.ok,
+        ...(typeof d.reason === 'string' ? { reason: d.reason } : {}),
+        ...(typeof d.error === 'string' ? { error: d.error } : {}),
+      });
+      return;
     }
   });
   // iframe 加载完成后下发握手消息（携带 token）。
@@ -234,7 +262,7 @@ if (iframeEl) {
     let helloAttempts = 0;
     const sendHello = () => {
       if (!bridgeAcked && iframeEl.contentWindow) {
-        iframeEl.contentWindow.postMessage({ kind: 'bridgeHello', token: TOKEN, imageFallback: IMAGE_FALLBACK, shortcuts: SHORTCUTS }, iframeSrc);
+        iframeEl.contentWindow.postMessage({ kind: 'bridgeHello', token: TOKEN, imageFallback: IMAGE_FALLBACK, shortcuts: SHORTCUTS, workspaceSwitch: WORKSPACE_SWITCH }, iframeSrc);
       }
     };
     sendHello();
@@ -366,7 +394,7 @@ export function stoppedPage(t: T, ctx: PageCtx): string {
 export function readyPage(
   url: string,
   ctx: PageCtx,
-  bridge?: { token: string; enabled: boolean; imageFallback?: boolean; shortcuts?: Record<string, string> },
+  bridge?: { token: string; enabled: boolean; imageFallback?: boolean; shortcuts?: Record<string, string>; workspaceSwitch?: 'auto' | 'api' | 'dom' },
   t?: T,
 ): string {
   // 桥接启用时注入握手脚本；未传入或 enabled=false 时保持向后兼容，不注入
@@ -376,6 +404,7 @@ export function readyPage(
         new URL(url).origin,
         bridge.imageFallback === true,
         bridge.shortcuts ?? {},
+        bridge.workspaceSwitch ?? 'auto',
       )}</script>`
     : '';
   // 提示条控制脚本始终注入（提示条本身始终渲染但默认隐藏，扩展侧可随时点亮）

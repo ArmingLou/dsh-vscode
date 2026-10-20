@@ -542,8 +542,12 @@ export function activate(context: vscode.ExtensionContext): void {
   const imageFallbackGetter = (): boolean => readConfig().config.imageFallback;
   // 快捷键映射 getter：dsh.bridge.shortcuts（含默认映射）随握手消息带给桥接客户端
   const shortcutsGetter = (): Record<string, string> => readConfig().config.shortcuts;
+  // 工作区切换路径 getter：dsh.bridge.workspaceSwitch（auto/api/dom）随握手消息带给桥接客户端
+  const workspaceSwitchGetter = (): 'auto' | 'api' | 'dom' => readConfig().config.workspaceSwitch;
   // 上次渲染用快捷键映射（配置变更时对比，决定是否重渲染面板让 iframe 重新握手）
   let lastShortcuts: Record<string, string> = config.shortcuts;
+  // 上次渲染用工作区切换路径（同上：变化即重渲染，让 iframe 重新握手下发新模式位）
+  let lastWorkspaceSwitch: 'auto' | 'api' | 'dom' = config.workspaceSwitch;
   // URL 解析器：远程窗口经 vscode.env.asExternalUri 建立端口隧道，返回本地可达 URL；本地原样返回
   const resolveExternalUrl = createUrlResolver({
     asExternalUri: async (uri) => await vscode.env.asExternalUri(vscode.Uri.parse(uri.toString())),
@@ -613,6 +617,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void syncWorkspaceOnce(); // 桥接握手成功后触发工作区同步
     },
     dshPathBasesGetter, // 文件链接相对路径的 DSH 侧基准：会话 cwd（首选）+ 工作区注册表（兜底）（v0.3.25）
+    workspaceSwitchGetter, // 工作区切换路径模式：auto/api/dom 随握手下发 iframe（v0.3.27）
   );
   // 复制网址命令读取面板的展示 URL（远程=隧道本地 URL）
   getDisplayUrl = () => panel.getDisplayUrl();
@@ -673,7 +678,14 @@ export function activate(context: vscode.ExtensionContext): void {
   async function syncWorkspaceOnce(): Promise<void> {
     if (workspaceSynced) return;
     const root = workspaceRootGetter();
-    if (root === undefined) return;
+    if (root === undefined) {
+      // M2：同步流程结束但没有可下发的工作区根（未打开文件夹/多根未解析）——
+      // 页面侧因此拿不到 workspaceId（bridgeSyncWorkspace 不下发），切换路径记 via='none'。
+      // 这是该场景在扩展侧的唯一观测面，记 warn 便于排障（页面侧不猜测、不切换）。
+      console.warn('[dsh] workspace sync skipped: no workspace root resolved (workspaceId will not be sent)');
+      appendLog('[bridge] workspace sync skipped: no workspace root resolved');
+      return;
+    }
     const snapshot = manager?.getSnapshot();
     if (!snapshot || snapshot.state !== 'ready' || !snapshot.url) return;
     try {
@@ -709,8 +721,13 @@ export function activate(context: vscode.ExtensionContext): void {
         onConfigChanged();
         // 快捷键映射变化：重渲染面板 → 握手脚本把新映射带给 iframe（iframe 随重渲染重载并重新握手）
         const { config } = readConfig();
+        // 工作区切换路径变化：同样需要重渲染（模式位随 hello 下发，iframe 重载后才生效）
+        const switchChanged = config.workspaceSwitch !== lastWorkspaceSwitch;
+        if (switchChanged) lastWorkspaceSwitch = config.workspaceSwitch;
         if (JSON.stringify(config.shortcuts) !== JSON.stringify(lastShortcuts)) {
           lastShortcuts = config.shortcuts;
+          panel.refresh();
+        } else if (switchChanged) {
           panel.refresh();
         }
       }

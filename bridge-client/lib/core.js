@@ -747,6 +747,122 @@ export function resolveFetchUrl(input) {
   return '';
 }
 
+// ————— 工作区菜单匹配（自动切换工作区，v0.3.27）—————
+// 背景（bug 根因）：旧实现 client.js:58 用 `targets.some(s => t === s || t.includes(s))`
+// 匹配菜单项可见文本，且遍历「首个命中即 click 并结束」。当工作区名为 suansuan 与
+// suansuan-hot-fix 并存时，label `suansuan-hot-fix` 的子串语义命中目标 `suansuan`，
+// 而 DSH 菜单常按最近使用排序（长名在前）→ 短名被长名劫持，切错工作区。
+// 修复：两段式匹配 + 全量候选扫描后再决定，见 pickWorkspaceMenuItem。
+
+/**
+ * 规范化路径分隔符：反斜杠统一成正斜杠、去掉尾部分隔符（保留根目录 "/"）。
+ * 兼容 Windows 路径与 macOS/Linux 路径，使 /a/b、/a/b/、\a\b 视为同一路径。
+ */
+export function normalizeWorkspacePath(p) {
+  if (typeof p !== 'string') return '';
+  const s = p.trim().replace(/\\/g, '/');
+  if (s === '' || s === '/') return s;
+  return s.replace(/\/+$/, '');
+}
+
+/**
+ * 由工作区绝对路径构造匹配目标列表（高优先级在前）：
+ *   [规范化全路径, 父目录/名字, 名字]
+ * 父目录一级用于降低同名不同目录的歧义（如 a/suansuan vs b/suansuan）；
+ * 无父级信息（根目录直属）时自动退化为纯 basename，保证单层目录仍能匹配。
+ */
+export function buildWorkspaceMatchTargets(path) {
+  const full = normalizeWorkspacePath(path);
+  if (full === '') return [];
+  const parts = full.split('/').filter((x) => x !== '');
+  const name = parts.length > 0 ? parts[parts.length - 1] : '';
+  const parent = parts.length > 1 ? parts.slice(-2).join('/') : '';
+  const targets = [full];
+  if (parent !== '') targets.push(parent);
+  if (name !== '') targets.push(name);
+  // 去重并保持顺序（父目录与名字相同时不重复）
+  return targets.filter((t, i) => targets.indexOf(t) === i);
+}
+
+/** 判断两个目标字符串是否在「路径/名字」语义下相等（大小写不敏感，分隔符已规范化） */
+function samePathOrName(a, b) {
+  const x = normalizeWorkspacePath(a).toLowerCase();
+  const y = normalizeWorkspacePath(b).toLowerCase();
+  if (x === '' || y === '') return false;
+  return x === y;
+}
+
+/**
+ * 判断 label 是否「边界感知」地命中某个目标（两段式的第二段用）。
+ * 边界语义（杜绝 `suansuan` 命中 `suansuan-hot-fix` 这类前缀劫持）：
+ *   - 任一侧含斜杠 → 走「路径后缀」语义：整串相等，或以 `/` 为边界的后缀相等；
+ *   - 都不含斜杠 → 走「空白分词」语义：label 按空格切词后，某个词完整等于目标
+ *     （`WS suansuan dev` 命中 `suansuan`，而 `suansuan-hot-fix` 只是一整个词，不命中）。
+ * 注意 hyphen/underscore 属于名字本身的一部分，不在此处切分——否则 `suansuan`
+ * 会重新命中目录名 `suansuan-hot-fix`，正是本 bug 的现象。
+ */
+function isBoundaryAwareHit(label, target) {
+  const t = normalizeWorkspacePath(target).toLowerCase();
+  const l = normalizeWorkspacePath(label).toLowerCase();
+  if (t === '' || l === '') return false;
+  if (t.includes('/') || l.includes('/')) {
+    return l === t || l.endsWith('/' + t) || t.endsWith('/' + l);
+  }
+  return l.split(/\s+/).filter(Boolean).includes(t);
+}
+
+/**
+ * 两段式工作区菜单项选择（纯函数，核心修复）。
+ *
+ * @param {Array<{ text: string }>} candidates 菜单项（已取出可见文本）
+ * @param {string} path 当前工作区绝对路径（bridgeWorkspacePath）
+ * @returns {{ index: number, text: string } | null} 命中项；无命中返回 null
+ *
+ * 第一段（精确优先）：只接受与 targets 中任一项「规范化后相等」的项。
+ *   命中多个时按 targets 优先级取最高者对应的项（全路径 > 父/名 > basename），
+ *   同一优先级内取菜单中先出现者（DOM 顺序稳定，不因渲染排序变化而漂移）。
+ * 第二段（仅第一段无命中）：才允许边界感知的包含/路径后缀回退，
+ *   同样全量扫描后按 target 优先级取最先命中者，禁止「首个命中即返回」。
+ */
+export function pickWorkspaceMenuItem(candidates, path) {
+  const targets = buildWorkspaceMatchTargets(path);
+  if (targets.length === 0 || !Array.isArray(candidates) || candidates.length === 0) return null;
+  const texts = candidates.map((c) => String((c && c.text) || '').trim());
+
+  // —— 第一段：精确相等 ——
+  for (const target of targets) {
+    for (let i = 0; i < texts.length; i++) {
+      if (texts[i] !== '' && samePathOrName(texts[i], target)) {
+        return { index: i, text: texts[i] };
+      }
+    }
+  }
+  // —— 第二段：边界感知回退（无精确命中时）——
+  for (const target of targets) {
+    for (let i = 0; i < texts.length; i++) {
+      if (texts[i] !== '' && isBoundaryAwareHit(texts[i], target)) {
+        return { index: i, text: texts[i] };
+      }
+    }
+  }
+  return null;
+}
+
+// 构造"工作区切换结果"消息（bridgeWorkspaceSwitchResult，页面 → 扩展，仅观测）。
+// via: api（uiWorkspace.openWorkspace 路径）/ dom（DOM 回退路径）/ none（无 workspaceId 不切换）。
+// ok: undefined 表示"判定不了"（如 DOM 路径 unknown），不得冒充成功；扩展侧仅记日志、不做重试决策。
+export function buildWorkspaceSwitchResultMessage(result) {
+  const msg = {
+    kind: 'bridgeWorkspaceSwitchResult',
+    via: result.via,
+    workspaceId: result.workspaceId,
+  };
+  if (result.ok !== undefined) msg.ok = result.ok;
+  if (result.reason !== undefined) msg.reason = result.reason;
+  if (result.error !== undefined) msg.error = result.error;
+  return msg;
+}
+
 /**
  * 把 RPC 响应重新打包为「携带指定 rpcId」的新 Response。
  * 图片降级重发会使用新 rpcId（避免与服务端已处理请求撞车），而重发响应需要以

@@ -209,3 +209,38 @@ export function resolveFetchUrl(input: unknown): string;
 /** 把 RPC 响应打包为携带指定 rpcId 的新 Response（降级重发响应交回 DSH 时统一请求-响应身份）；非 JSON/无 rpcId 时原样返回 */
 export function rewriteRpcId(response: unknown, rpcId: string): Promise<Response>;
 
+/** 工作区切换结果（页面 → 扩展，仅观测面）：ok=undefined 表示判定不了，不得冒充成功 */
+export interface WorkspaceSwitchResult {
+  via: 'api' | 'dom' | 'none';
+  workspaceId: string;
+  ok?: boolean;
+  reason?: string;
+  error?: string;
+}
+
+/** 构造 bridgeWorkspaceSwitchResult 消息（省略 ok/reason/error 的可选字段按传入取舍） */
+export function buildWorkspaceSwitchResultMessage(result: WorkspaceSwitchResult): Record<string, unknown>;
+
+// —— 工作区菜单匹配（自动切换工作区；两段式：精确优先 + 边界感知回退） ——
+
+/** 规范化路径分隔符：反斜杠统一成正斜杠、去掉尾部分隔符（保留根目录 "/"） */
+export function normalizeWorkspacePath(p: string): string;
+
+/**
+ * 由工作区绝对路径构造匹配目标列表（高优先级在前）：
+ *   [规范化全路径, 父目录/名字, 名字]
+ * 无父级信息（根目录直属）时退化为纯 basename；空路径返回 []。
+ */
+export function buildWorkspaceMatchTargets(path: string): string[];
+
+/**
+ * 两段式工作区菜单项选择（纯函数，短名被长名劫持 bug 的修复核心）。
+ * 第一段：全量扫描，只接受与 targets 规范化后相等的项；命中多个按 target 优先级取最高者。
+ * 第二段（仅第一段无命中）：边界感知的包含/路径后缀回退，同样全量扫描后再决定。
+ * @returns 命中项 { index, text }；无命中返回 null
+ */
+export function pickWorkspaceMenuItem(
+  candidates: { text: string }[],
+  path: string,
+): { index: number; text: string } | null;
+

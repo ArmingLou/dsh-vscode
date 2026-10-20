@@ -33,6 +33,12 @@ export interface RawDshConfig {
    * 接受完整 URL（`http://host:port/?token=XXX`）或纯令牌字符串，自动归一化。
    */
   externalToken?: string;
+  /**
+   * 工作区自动切换路径（dsh.bridge.workspaceSwitch）：
+   * auto（默认，uiWorkspace API 优先 + DOM 回退）/ api（强制 API）/
+   * dom（强制 DOM 回退，排障用）。
+   */
+  workspaceSwitch?: string;
 }
 
 /** 规范化后的配置（均有合法默认值） */
@@ -60,6 +66,8 @@ export interface DshConfig {
   shortcuts: Record<string, string>;
   /** 外部已启动 dsh web 服务的访问令牌（空串 = 未配置；已归一化为纯令牌） */
   externalToken: string;
+  /** 工作区自动切换路径（auto/api/dom，已校验） */
+  workspaceSwitch: 'auto' | 'api' | 'dom';
 }
 
 /**
@@ -95,6 +103,7 @@ export const DEFAULTS: DshConfig = {
   imageFallback: true,
   shortcuts: DEFAULT_SHORTCUTS,
   externalToken: '',
+  workspaceSwitch: 'auto',
 };
 
 /**
@@ -198,11 +207,27 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
     }
   }
 
+  // dsh.bridge.workspaceSwitch：auto/api/dom 三值白名单。
+  // 缺失静默回退默认 auto；提供了非法值记错误并回退默认（与 workspaceRootIndex 同模式）。
+  let workspaceSwitch: 'auto' | 'api' | 'dom';
+  if (raw.workspaceSwitch === undefined) {
+    workspaceSwitch = DEFAULTS.workspaceSwitch;
+  } else if (
+    raw.workspaceSwitch !== 'auto' &&
+    raw.workspaceSwitch !== 'api' &&
+    raw.workspaceSwitch !== 'dom'
+  ) {
+    errors.push(`dsh.bridge.workspaceSwitch must be one of auto/api/dom, got ${JSON.stringify(raw.workspaceSwitch)}`);
+    workspaceSwitch = DEFAULTS.workspaceSwitch;
+  } else {
+    workspaceSwitch = raw.workspaceSwitch;
+  }
+
   return {
     config: {
       host, port, autoStart, stopOnExit, extraArgs, bridgeEnabled, workspaceRootIndex,
       silenceWarning, executablePath, openInBrowser, remoteEnabled, imageFallback, shortcuts,
-      externalToken,
+      externalToken, workspaceSwitch,
     },
     errors,
   };
@@ -226,5 +251,6 @@ export function readConfig(): { config: DshConfig; errors: string[] } {
     imageFallback: ws.get<boolean>('image.fallback'),
     shortcuts: ws.get<Record<string, string>>('bridge.shortcuts'),
     externalToken: ws.get<string>('externalToken'),
+    workspaceSwitch: ws.get<string>('bridge.workspaceSwitch'),
   });
 }
