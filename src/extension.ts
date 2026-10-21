@@ -471,6 +471,44 @@ export function activate(context: vscode.ExtensionContext): void {
       appendLog('[stop] 用户取消停止操作：保持当前连接');
       return 'cancel';
     },
+    // owner 窗口「停止服务」遇到「还有别的窗口在用该共享服务」时的决策对话框（modal 三选一，
+    // 停服务前再弹一次二次确认）。仅 dsh.stop 命令路径会触发，deactivate 的 stop() 绝不弹窗。
+    askStopOwned: async (info) => {
+      const authority = info.authority;
+      const stopAll = t('stop.owned.stopAll');
+      const detach = t('stop.owned.detach');
+      const cancel = t('stop.cancel');
+      appendLog(`[stop] ${authority} 本窗口（owner）点停止服务，仍有 ${info.othersCount} 个窗口在使用，弹出停止方式选择`);
+      const choice = await vscode.window.showWarningMessage(
+        t('stop.owned.title'),
+        { modal: true, detail: t('stop.owned.detail', { count: info.othersCount }) },
+        stopAll,
+        detach,
+        cancel,
+      );
+      if (choice === stopAll) {
+        // 停服务会断开所有其他窗口：二次确认后才真正执行（ESC/关闭弹窗按取消处理）
+        const confirmStop = t('stop.confirmStop');
+        const confirmed = await vscode.window.showWarningMessage(
+          t('stop.owned.confirm', { count: info.othersCount }),
+          { modal: true },
+          confirmStop,
+          cancel,
+        );
+        if (confirmed === confirmStop) {
+          appendLog(`[stop] 用户二次确认：停止服务（其他 ${info.othersCount} 个窗口将断开）`);
+          return 'stop';
+        }
+        appendLog('[stop] 停止服务二次确认被取消：保持当前连接');
+        return 'cancel';
+      }
+      if (choice === detach) {
+        appendLog('[stop] 用户选择仅断开本窗口（服务继续运行，交由其他窗口使用）');
+        return 'handover';
+      }
+      appendLog('[stop] 用户取消停止操作：保持当前连接');
+      return 'cancel';
+    },
     // 端口冲突强制三选一（dsh-unauthenticated 且 Cookie 复用落空时）：
     // modal 弹窗，ESC/关闭立即重弹直到用户明确选择；等待期间不落任何回退。
     askPortConflict: async (info) => {
@@ -638,7 +676,10 @@ export function activate(context: vscode.ExtensionContext): void {
 
   /**
    * 「停止服务」命令（dsh.stop，面板标题栏 Stop Service）：
-   * - 自有服务（owned）或服务未就绪 → 直接 manager.stop()（原有语义，无弹窗）；
+   * - 自有服务（owned）且已就绪，且还有别的窗口在用该服务 → manager.stopOwnedService()：
+   *   弹「停止服务（会断开其他窗口） / 仅断开本窗口 / 取消」+ 强停二次确认（对话框在注入的
+   *   askStopOwned 回调内）；无其他使用者 / 注册表读不到 → 不弹窗（直接停 / 保守移交）。
+   * - 自有服务（owned）但未就绪 → 直接 manager.stop()（避免打断启动流程的复杂语义）；
    * - 复用他窗口的共享服务（ready 且 owned=false）→ manager.stopSharedService()：
    *   有存活 owner 记录 → 弹「仅断开本窗口连接 / 强制停止服务 / 取消」+ 强停二次确认
    *   （对话框在注入的 askStopReused 回调内，见上）；无记录 / 记录失效 → 提示后仅脱钩。
@@ -649,12 +690,24 @@ export function activate(context: vscode.ExtensionContext): void {
     if (!m) return;
     void (async () => {
       const s = m.getSnapshot();
-      if (s.owned || s.state !== 'ready') {
+      const authority = `${m.getTarget().host}:${m.getTarget().port}`;
+      if (s.owned) {
+        if (s.state !== 'ready') {
+          await m.stop(); // 启动中/等待中就绪尚未确认：维持原行为不弹窗
+          return;
+        }
+        const outcome = await m.stopOwnedService();
+        if (outcome === 'handover' || outcome === 'unknown') {
+          // 移交/保守移交：对话框已表达「仅断开本窗口」，这里补一条说明服务仍在运行
+          void vscode.window.showInformationMessage(t('stop.owned.handoverNotice', { authority }));
+        }
+        return;
+      }
+      if (s.state !== 'ready') {
         await m.stop();
         return;
       }
       const outcome = await m.stopSharedService();
-      const authority = `${m.getTarget().host}:${m.getTarget().port}`;
       if (outcome === 'no-record') {
         void vscode.window.showInformationMessage(t('stop.noOwnerRecord', { authority }));
       } else if (outcome === 'gone') {

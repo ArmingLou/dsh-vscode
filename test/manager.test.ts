@@ -8,6 +8,7 @@ import {
   type ManagerDeps,
   type PortConflictDecision,
   type SharedStopAskInfo,
+  type OwnedStopAskInfo,
   type UsersRecord,
   type UsersStore,
 } from '../src/service/manager';
@@ -307,7 +308,7 @@ test('等待中子进程退出且端口被抢占（非 dsh）：自动换端口�
   assert.equal(s.url, 'http://127.0.0.1:3081/'); // 运行时替换为临时端口
   assert.deepEqual(fallbackCalls, [[3080, 3081]]); // 弹窗通知
   assert.equal(h.spawnCount, 2); // 换端口后重新启动一次
-  assert.ok(logs.some((l) => l.includes('启动期间被抢占') && l.includes('3081')));
+  assert.ok(logs.some((l) => l.includes('子进程启动失败退出') && l.includes('3081')));
   h.manager.dispose();
 });
 
@@ -1944,4 +1945,191 @@ test('根因回归：B 取消一次 Stop 对话框（触发 prune）后 A 退出
   await a.manager.stop();
   a.manager.dispose();
   b.manager.dispose();
+});
+
+// —— owner 窗口 stopServiceCmd 的「还有其他使用者」弹窗（deps.askStopOwned）——
+// 用户报告：A 窗口首启 3080（owner）、B 窗口复用；B 点 Stop Service 有三选一弹窗，
+// 但 A（owner）点 Stop Service 不弹窗直接停服务（把 B 一起断掉）。owner 侧也须让用户选择。
+
+/** owner（A）+ 复用窗口（B）共用同一实例，A 注入 askStopOwned 决策回调 */
+function makeOwnedAskHarness(decision: 'stop' | 'handover' | 'cancel', askCalls?: OwnedStopAskInfo[]) {
+  const ownerJar = new Map<string, number>();
+  const usersJar = new Map<string, number[]>();
+  const extKills: number[] = [];
+  const shared = {
+    ownerStore: {
+      load: (host: string, port: number) => ownerJar.get(`${host}:${port}`) ?? null,
+      save: (host: string, port: number, pid: number) => { ownerJar.set(`${host}:${port}`, pid); },
+      clear: (host: string, port: number) => { ownerJar.delete(`${host}:${port}`); },
+    },
+    usersStore: jarUsersStore(usersJar),
+    externalProcess: {
+      isAlive: () => true,
+      stop: async (pid: number) => { extKills.push(pid); },
+    },
+  };
+  const a = makeHarness(undefined, {
+    selfPid: 9001,
+    ...shared,
+    askStopOwned: async (info) => { askCalls?.push(info); return decision; },
+  });
+  const b = makeHarness(undefined, { selfPid: 9002, ...shared });
+  return { a, b, ownerJar, usersJar, extKills };
+}
+
+test('owner Stop：还有其他窗口在用 → 选「仅断开本窗口」→ 子进程不 kill、owner 记录保留、本窗口注销（handover）', async () => {
+  const askCalls: OwnedStopAskInfo[] = [];
+  const { a, b, ownerJar, usersJar, extKills } = makeOwnedAskHarness('handover', askCalls);
+  await bootOwned(a);
+  await bootReuse(b);
+  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9001, 9002], '两窗口都在册');
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234);
+  const outcome = await a.manager.stopOwnedService();
+  assert.equal(outcome, 'handover');
+  assert.equal(askCalls.length, 1, '还有其他使用者：必须弹窗让 owner 选择');
+  assert.equal(askCalls[0].othersCount, 1, '弹窗应报告其他使用者数量');
+  assert.deepEqual(askCalls[0].pids, [9002], '弹窗应报告其他使用者 pid（不含自己）');
+  assert.equal(a.child?.killed.length ?? 0, 0, '仅断开本窗口：绝不对自启子进程发 kill');
+  assert.deepEqual(extKills, [], '不触发外部强停');
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留（供其他窗口/最后退出者定位）');
+  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9002], '本窗口已注销，B 仍在册');
+  assert.equal(a.manager.getSnapshot().state, 'idle', '本窗口脱钩回 idle');
+  assert.equal(a.manager.getSnapshot().owned, false);
+  assert.equal(a.manager.isExitKillSkipped(), true, '移交标志须置位（exit 钩子跳过兜底杀）');
+  assert.equal(b.manager.getSnapshot().state, 'ready', 'B 侧连接不受影响');
+  await a.manager.stop(); // 收尾：释放 A 的 exit 钩子（此时已 idle）
+  a.manager.dispose();
+  b.manager.dispose();
+});
+
+test('owner Stop：还有其他窗口在用 → 选「停止服务」→ 子进程被 kill、owner 记录清理（stopped）', async () => {
+  const askCalls: OwnedStopAskInfo[] = [];
+  const { a, b, ownerJar, usersJar } = makeOwnedAskHarness('stop', askCalls);
+  await bootOwned(a);
+  await bootReuse(b);
+  const outcome = await a.manager.stopOwnedService();
+  assert.equal(outcome, 'stopped');
+  assert.equal(askCalls.length, 1, '还有其他使用者：弹窗');
+  assert.ok((a.child?.killed ?? []).includes('SIGTERM'), '确认停止后应停掉自启子进程');
+  assert.equal(ownerJar.has('127.0.0.1:3080'), false, '停止服务后清 owner 记录');
+  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9002], '本窗口注销，B 仍在册（B 侧将由健康探测发现服务已死）');
+  assert.equal(a.manager.getSnapshot().state, 'idle');
+  assert.equal(a.manager.getSnapshot().owned, false);
+  a.manager.dispose();
+  b.manager.dispose();
+});
+
+test('owner Stop：选「取消」→ 保持连接，不动子进程/记录/注册表（cancel）', async () => {
+  const askCalls: OwnedStopAskInfo[] = [];
+  const { a, b, ownerJar, usersJar } = makeOwnedAskHarness('cancel', askCalls);
+  await bootOwned(a);
+  await bootReuse(b);
+  const outcome = await a.manager.stopOwnedService();
+  assert.equal(outcome, 'cancel');
+  assert.equal(askCalls.length, 1);
+  assert.equal(a.child?.killed.length ?? 0, 0, '取消不得 kill');
+  assert.equal(a.manager.getSnapshot().state, 'ready', '取消后保持就绪');
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234, '取消不动 owner 记录');
+  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9001, 9002], '取消不动注册表');
+  a.manager.dispose();
+  b.manager.dispose();
+});
+
+test('owner Stop：无其他使用者 → 不弹窗、直接停（no-others，原行为不回退）', async () => {
+  const askCalls: OwnedStopAskInfo[] = [];
+  const h = makeHarness(undefined, {
+    askStopOwned: async (info) => { askCalls.push(info); return 'handover'; },
+  });
+  await bootOwned(h); // 单窗口：唯一使用者
+  const outcome = await h.manager.stopOwnedService();
+  assert.equal(outcome, 'no-others');
+  assert.equal(askCalls.length, 0, '无其他使用者不得弹窗');
+  assert.ok((h.child?.killed ?? []).includes('SIGTERM'), '照旧停掉自启子进程');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '照旧清 owner 记录');
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.manager.dispose();
+});
+
+test('owner Stop：注册表读取失败（null）→ 保守移交不杀（unknown），绝不误杀其他窗口', async () => {
+  const ownerJar = new Map<string, number>();
+  const h = makeHarness(undefined, {
+    selfPid: 9001,
+    ownerStore: {
+      load: (host: string, port: number) => ownerJar.get(`${host}:${port}`) ?? null,
+      save: (host: string, port: number, pid: number) => { ownerJar.set(`${host}:${port}`, pid); },
+      clear: (host: string, port: number) => { ownerJar.delete(`${host}:${port}`); },
+    },
+    usersStore: {
+      load: () => { throw new Error('Canceled'); }, // 退出/存储关闭期：注册表读不到
+      save: async () => { throw new Error('Canceled'); },
+      clear: async () => { throw new Error('Canceled'); },
+    },
+    askStopOwned: async () => 'stop', // 即使回调想强停，也不能在「不确定」时被调用
+  });
+  await bootOwned(h);
+  assert.equal(h.manager.getSnapshot().state, 'ready');
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234);
+  const outcome = await h.manager.stopOwnedService();
+  assert.equal(outcome, 'unknown');
+  assert.equal(h.child?.killed.length ?? 0, 0, '注册表读不到：保守移交，不得 kill');
+  assert.equal(h.manager.isExitKillSkipped(), true, '保守移交同样要置 exit 钩子跳过标志');
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留');
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.manager.dispose();
+});
+
+test('owner Stop：未注入决策回调（旧装配兜底）→ 保守移交，绝不误杀其他使用者', async () => {
+  const { a, b, ownerJar, usersJar, extKills } = (() => {
+    const ownerJar = new Map<string, number>();
+    const usersJar = new Map<string, number[]>();
+    const extKills: number[] = [];
+    const shared = {
+      ownerStore: {
+        load: (host: string, port: number) => ownerJar.get(`${host}:${port}`) ?? null,
+        save: (host: string, port: number, pid: number) => { ownerJar.set(`${host}:${port}`, pid); },
+        clear: (host: string, port: number) => { ownerJar.delete(`${host}:${port}`); },
+      },
+      usersStore: jarUsersStore(usersJar),
+      externalProcess: {
+        isAlive: () => true,
+        stop: async (pid: number) => { extKills.push(pid); },
+      },
+    };
+    return {
+      a: makeHarness(undefined, { selfPid: 9001, ...shared }), // 不注入 askStopOwned
+      b: makeHarness(undefined, { selfPid: 9002, ...shared }),
+      ownerJar, usersJar, extKills,
+    };
+  })();
+  await bootOwned(a);
+  await bootReuse(b);
+  const outcome = await a.manager.stopOwnedService();
+  assert.equal(outcome, 'handover');
+  assert.equal(a.child?.killed.length ?? 0, 0, '无决策回调：保守移交不 kill');
+  assert.deepEqual(extKills, []);
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留');
+  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9002], '本窗口已注销，B 仍在册');
+  await a.manager.stop();
+  a.manager.dispose();
+  b.manager.dispose();
+});
+
+test('复用窗口 Stop 路径不变：走 askStopReused（不是 askStopOwned），owner 记录存在时仍三选一强停', async () => {
+  const ownedAsk: OwnedStopAskInfo[] = [];
+  const reusedAsk: SharedStopAskInfo[] = [];
+  const h = makeHarness(undefined, {
+    askStopOwned: async (info) => { ownedAsk.push(info); return 'handover'; },
+    askStopReused: async (info) => { reusedAsk.push(info); return 'force-stop'; },
+  });
+  h.ownerJar.set('127.0.0.1:3080', 9999);
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  assert.equal(h.manager.getSnapshot().owned, false, '复用窗口 owned=false');
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'force-killed', '复用窗口行为不变：确认后强停他窗口服务');
+  assert.equal(reusedAsk.length, 1, '复用路径走 askStopReused');
+  assert.equal(ownedAsk.length, 0, '复用路径不得触碰 owner 决策回调');
+  assert.deepEqual(h.externalKillCalls, [9999]);
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false);
+  h.manager.dispose();
 });

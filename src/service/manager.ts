@@ -163,6 +163,13 @@ export interface ManagerDeps {
    * 未注入时维持旧行为：直接脱钩（不弹窗、不 kill）。
    */
   askStopReused?: (info: SharedStopAskInfo) => Promise<SharedStopDecision>;
+  /**
+   * 「owner 窗口停止服务」的决策回调（owner 窗口点 Stop Service、且使用者注册表显示
+   * **还有其他存活窗口**在使用该共享服务时调用；modal 三选一与强停前二次确认在扩展层实现）。
+   * 未注入时按保守语义兜底：移交（仅断开本窗口，不杀子进程）——绝不能在无回调时误杀
+   * 其他窗口正在使用的共享服务。
+   */
+  askStopOwned?: (info: OwnedStopAskInfo) => Promise<OwnedStopDecision>;
   /** 崩溃自愈 Cookie 复用的宽限重试间隔（毫秒，默认 1000；单测注入小值缩短用例耗时） */
   cookieGraceDelayMs?: number;
   /** 就绪后的健康探测间隔（毫秒，默认 30000；≤0 关闭探测） */
@@ -262,6 +269,39 @@ export type SharedStopOutcome =
   | 'gone'
   | 'no-record'
   | 'kill-failed';
+
+/** 「owner 窗口停止服务」决策回调的入参（使用者注册表显示还有其他存活窗口时才回调） */
+export interface OwnedStopAskInfo {
+  host: string;
+  port: number;
+  /** 展示用 host:port（日志与文案变量） */
+  authority: string;
+  /** 其他仍在使用的窗口数（= pids.length，供文案 {count}） */
+  othersCount: number;
+  /** 其他仍在使用的窗口扩展宿主 pid */
+  pids: number[];
+}
+
+/**
+ * 「owner 窗口停止服务」的对话框决策（modal 在扩展层实现：三选一
+ * 「停止服务（会断开其他窗口） / 仅断开本窗口 / 取消」+ 强停前的二次确认，均在回调内完成）。
+ * - 'stop'：用户已通过二次确认，同意停止服务（杀本窗口自启的子进程，其他窗口随之断开）；
+ * - 'handover'：仅断开本窗口——移交：不杀子进程、保留 owner 记录、服务继续给其他窗口用；
+ * - 'cancel'：用户取消（含二次确认被否），保持当前连接不动。
+ */
+export type OwnedStopDecision = 'stop' | 'handover' | 'cancel';
+
+/**
+ * stopOwnedService() 的执行结果（命令层据此决定是否追加提示文案）：
+ * - 'stopped'：已停止服务（无其他使用者直接停，或用户确认停止）——本窗口子进程被杀、
+ *   owner 记录清理、本窗口注销；
+ * - 'handover'：仅断开本窗口（用户选择，或未注入决策回调时的保守兜底）——子进程不杀、
+ *   owner 记录保留、本窗口注销；
+ * - 'no-others'：无其他存活使用者，维持原行为直接停止（不弹窗）；
+ * - 'unknown'：使用者注册表读取失败，无法确认是否有其他使用者 → 保守移交（不杀）；
+ * - 'cancel'：用户取消，保持连接。
+ */
+export type OwnedStopOutcome = 'stopped' | 'handover' | 'no-others' | 'unknown' | 'cancel';
 
 /** 启动总超时默认值（毫秒）——dsh 冷启动约 14s，留 4x 余量覆盖慢机/多实例；按用户决定固定 60s */
 const DEFAULT_START_TIMEOUT_MS = 60000;
@@ -587,6 +627,99 @@ export class ServiceManager {
     await this.clearOwnerPidIfMine(pid); // 强停成功清记录（owner 窗口侧的 exit 清理同样会清，幂等）
     await this.detachReused();
     return 'force-killed';
+  }
+
+  /**
+   * 当前仍在使用该共享服务的**其他窗口** pid 列表。
+   * 复用 pruneDeadUsers()（已过滤死 pid、且判定用列表已排除本窗口 selfPid）；返回 null
+   * 表示注册表读取失败——调用方必须按「不确定」处理（保守不清任何进程）。
+   */
+  async countOtherLiveUsers(): Promise<number[] | null> {
+    const others = await this.pruneDeadUsers();
+    if (others === null) return null;
+    const selfPid = this.deps.selfPid ?? process.pid;
+    // 防御：pruneDeadUsers 已排除自己；万一将来实现变化，此处再过滤一次，避免把
+    // 本窗口算成「其他使用者」（否则 owner 点 Stop 会被自己的登记骗出一个弹窗）。
+    return others.filter((pid) => pid !== selfPid);
+  }
+
+  /**
+   * owner 窗口「仅断开本窗口」的移交（**仅由 stopOwnedService 调用**，绝不用于程序化 stop）：
+   * 服务继续运行给其他窗口用，本窗口脱钩。与 stop()/stopOwned() 的差别是**一个都不杀**：
+   * - 不 kill 子进程（child 引用保留，退出时由 releaseOnExit 按注册表决定去留）；
+   * - 置 skipExitKill=true 且 sharedUseSignaled=true（父进程 exit 钩子据此跳过兜底杀——
+   *   本窗口退出时其他窗口仍在用该服务，绝不能僵尸兜底把共享服务打掉）；
+   * - **保留跨窗口 owner 记录**（其他窗口/最后退出者仍可据此定位并清理该进程）；
+   * - 注销本窗口的使用者登记、停健康探测、停代理、回 idle（owned=false）。
+   */
+  async handoverOwned(): Promise<void> {
+    const authority = `${this.opts.host}:${this.opts.port}`;
+    // 移交标志：exit 钩子兜底杀必须跳过（此时子进程仍存活且其他窗口在用）
+    this.skipExitKill = true;
+    this.sharedUseSignaled = true;
+    this.clearHealthWatch(); // 本窗口不再使用该服务，健康探测无意义
+    this.sessionCookie = null; // 自启实例不走 Cookie 会话，防御性清空
+    await this.stopProxy(); // 面板嵌入代理属本窗口资源：随脱钩销毁
+    await this.unregisterSelf(); // 本窗口停止使用：注销使用者登记（其他窗口的登记保留）
+    this.persistLog(`[stop] ${authority} owner 窗口选择仅断开本窗口：服务继续运行（子进程 pid=${this.child?.pid ?? '无'} 未终止，owner 记录保留），移交其他使用者`);
+    this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
+  }
+
+  /**
+   * 「停止服务」的 owner 语义（**仅由命令层 dsh.stop 调用**；deactivate/程序化 stop 仍走
+   * stop() 且绝不弹窗）。owner 窗口（ready 且 owned=true）点 Stop Service 时先查使用者
+   * 注册表，判断是否还有其他窗口在用这个共享服务：
+   * - 无其他存活使用者 → 维持原行为直接停（'no-others'，不弹窗）；
+   * - 注册表读取失败（null）→ 无法确认 → **保守移交不杀**（'unknown'）；
+   * - 有其他存活使用者 → 经 deps.askStopOwned 弹窗三选一：
+   *   cancel=保持连接（'cancel'）；handover=移交（handoverOwned，不杀子进程、保留 owner
+   *   记录）；stop（回调内已完成二次确认）=强停（走 stop() → stopOwned 杀子进程并清记录）。
+   * 未注入决策回调（旧装配/单测兜底）→ 直接按 handover 兜底：绝不能在无弹窗时误杀其他
+   * 窗口正在使用的共享服务。
+   */
+  async stopOwnedService(): Promise<OwnedStopOutcome> {
+    const authority = `${this.opts.host}:${this.opts.port}`;
+    const others = await this.countOtherLiveUsers();
+    if (others === null) {
+      // 注册表读取失败：无法确认是否还有其他使用者 → 宁留孤儿不误杀（与退出清理同语义）
+      this.persistLog(`[stop] ${authority} 使用者注册表读取失败：无法确认是否还有其他窗口在用，保守移交（仅断开本窗口，不停止服务）`);
+      await this.handoverOwned();
+      return 'unknown';
+    }
+    if (others.length === 0) {
+      // 无其他存活使用者：维持原行为（直接停、不弹窗）
+      this.deps.log(`[stop] ${authority} 无其他窗口使用该服务，直接停止（不弹窗）`);
+      await this.stop();
+      return 'no-others';
+    }
+    const ask = this.deps.askStopOwned;
+    if (!ask) {
+      // 未注入决策回调（旧装配/单测兜底）：保守移交，绝不误杀其他使用者
+      this.persistLog(`[stop] ${authority} 未注入 owner 停止决策回调（旧装配），仍有 ${others.length} 个窗口在使用：保守移交（仅断开本窗口，不停止服务）`);
+      await this.handoverOwned();
+      return 'handover';
+    }
+    this.deps.log(`[stop] ${authority} 本窗口（owner）点停止服务，仍有 ${others.length} 个窗口在使用（pid=${others.join(',')}），弹出停止方式决策`);
+    const decision = await ask({
+      host: this.opts.host,
+      port: this.opts.port,
+      authority,
+      othersCount: others.length,
+      pids: others,
+    });
+    if (decision === 'cancel') {
+      this.deps.log(`[stop] 用户取消：保持与 ${authority} 的连接（服务不受影响）`);
+      return 'cancel';
+    }
+    if (decision === 'handover') {
+      this.deps.log(`[stop] 用户选择仅断开本窗口（${authority} 上的服务继续运行，交由其他窗口使用）`);
+      await this.handoverOwned();
+      return 'handover';
+    }
+    // stop：回调内已通过二次确认 → 强停（stop() 会杀自启子进程并清 owner 记录）
+    this.deps.log(`[stop] 用户确认停止 ${authority} 上的 DSH 服务（其他 ${others.length} 个窗口会断开）`);
+    await this.stop();
+    return 'stopped';
   }
 
   /**
@@ -1033,7 +1166,10 @@ export class ServiceManager {
             this.opts.host, this.opts.port, PORT_FALLBACK_ATTEMPTS, this.deps.probeService, this.opts.timeoutMs,
           );
           if (fallback !== null && !this.stopRequested) {
-            this.deps.log(`[process] 子进程退出（端口 ${this.opts.port} 启动期间被抢占），本次会话临时改用端口 ${fallback} 重启`);
+            // 文案必须精确：走到这里时自愈探测已排除「端口上有 dsh」，所以不一定是端口被抢占，
+            // 也可能是子进程自身启动失败（插件加载异常、依赖缺失等）。旧文案一律写「端口被抢占」，
+            // 排障时会把「插件崩溃」误读成「端口冲突」（实测踩过）。
+            this.deps.log(`[process] 子进程启动失败退出（端口 ${this.opts.port}），本次会话临时改用端口 ${fallback} 重启；具体原因见上方子进程 stderr`);
             this.deps.onPortFallback?.(this.opts.port, fallback);
             this.opts.port = fallback; // 运行时替换：本次会话内 URL/探测/重启均使用新端口
             return this.doStart(portFallbackRounds + 1); // 递归重启（新端口重新探测 + 启动）

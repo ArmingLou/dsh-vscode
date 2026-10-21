@@ -72,6 +72,16 @@ const messages = {
       'The process that started this DSH service has already exited. This window has only disconnected.',
     'stop.killFailed':
       'Failed to force-stop the shared DSH service at {authority}. It may still be running; this window has disconnected.',
+    // owner 窗口「停止服务」：还有其他窗口在用该共享服务时（对话框与提示）
+    'stop.owned.title': 'Stop DSH Service',
+    'stop.owned.detail':
+      '{count} other window(s) are using this DSH service. Stopping it will disconnect them.',
+    'stop.owned.stopAll': 'Stop Service (disconnects other windows)',
+    'stop.owned.detach': 'Disconnect This Window Only (keep service running)',
+    'stop.owned.confirm':
+      'This will terminate the service process — {count} other window(s) using it will disconnect. Are you sure you want to stop it?',
+    'stop.owned.handoverNotice':
+      'This window has disconnected. The DSH service at {authority} is still running for other windows.',
     // 桥接状态与警告
     'bridge.warnDegraded':
       'DSH bridge is not active. These features are unavailable: 1) click links to open in browser 2) click file paths to open in VS Code. You can retry installing the bridge or silence this warning.',
@@ -143,6 +153,14 @@ const messages = {
     'stop.ownerDead': '启动该 DSH 服务的进程已退出，本窗口仅断开连接。',
     'stop.killFailed':
       '强制停止 {authority} 上的共享 DSH 服务失败，服务可能仍在运行；本窗口已断开连接。',
+    // owner 窗口「停止服务」：还有其他窗口在用该共享服务时（对话框与提示）
+    'stop.owned.title': '停止 DSH 服务',
+    'stop.owned.detail': '还有 {count} 个窗口正在使用该 DSH 服务，停止服务会让它们断开连接。请选择处理方式：',
+    'stop.owned.stopAll': '停止服务（会断开其他窗口）',
+    'stop.owned.detach': '仅断开本窗口（服务继续运行）',
+    'stop.owned.confirm':
+      '将终止该服务进程，其他 {count} 个正在使用它的窗口会断开连接。确定要停止服务吗？',
+    'stop.owned.handoverNotice': '本窗口已断开连接，{authority} 上的 DSH 服务继续运行供其他窗口使用。',
     'bridge.warnDegraded':
       'DSH 桥接未生效，以下功能不可用：①点击链接跳转浏览器 ②点击文件路径在 VS Code 打开。可重试安装桥接，或不再显示本警告。',
     'bridge.retryNow': '重试安装',
