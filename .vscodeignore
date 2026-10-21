@@ -17,5 +17,7 @@ tsconfig.json
 README.zh.md
 CONTRIBUTING.md
 .playwright-mcp
+# 本地代理工作笔记与构建备份（未提交的开发产物，绝不进安装包）
+.agent/**
 # 图片降级临时缓存（工作区根目录残留，绝不进安装包）
 dsh-imgcache-*

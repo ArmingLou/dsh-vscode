@@ -100,12 +100,19 @@ export async function probeService(
       if (isRootLocation(location, target) && cookieOk) return 'dsh';
     }
     if (!res.ok) {
-      // 无令牌（含空串，见上）收到 401 且响应体为 dsh 认证提示 → 疑似 dsh 未认证。
-      // 带令牌的 401（令牌错误/过期）维持原 'foreign' 语义，不读响应体。
-      if (res.status === 401 && !authToken) {
+      // 401 一律读响应体判定（修正：此前「带令牌的 401」直接判 foreign，不读响应体）。
+      // 为什么必须改：dsh 的 launch token 每个进程随机生成且不落盘，dsh.externalToken 里
+      // 填过的令牌一旦 dsh 重启就必然过期；旧逻辑把「令牌过期的 dsh」误判成「非 dsh 程序占用」，
+      // 上层于是静默换端口另起一个 dsh —— 多窗口下表现为每个窗口各占一个端口，且用户
+      // 完全看不到「其实可以输入新令牌复用」的提示。
+      // 现在：响应体含 dsh 认证提示即判 dsh-unauthenticated（语义=「是 dsh，但当前凭证不可用」），
+      // 由上层走 Cookie 复用或「输入令牌 / 换端口 / 重试」提示。
+      if (res.status === 401) {
         const body = await res.text();
         if (body.includes(DSH_AUTH_REQUIRED_MARKER)) {
-          log?.(`[probe] ${host}:${port} → dsh-unauthenticated（HTTP 401，响应体片段：${snippet(body)}）`);
+          log?.(
+            `[probe] ${host}:${port} → dsh-unauthenticated（HTTP 401${authToken ? '，携带的令牌无效或已过期' : ''}，响应体片段：${snippet(body)}）`,
+          );
           return 'dsh-unauthenticated';
         }
         log?.(`[probe] ${host}:${port} → foreign（HTTP 401，响应体不含 dsh 认证标记，片段：${snippet(body)}）`);

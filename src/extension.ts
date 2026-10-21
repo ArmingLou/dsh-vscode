@@ -674,9 +674,16 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   /** 工作区同步：取当前 VS Code 工作区根目录 → dsh workspace/create（幂等）→ workspaceId 下发到 iframe */
-  let workspaceSynced = false;
+  // 关键：**每次握手都重新下发**，不设「只同步一次」的一次性守卫。
+  // 为什么：断开重连 / dsh 服务重启都会重建 webview + iframe（render() 重写 html），
+  // 页面侧桥接随文档重载、bridgeWorkspaceId 复位为空；若守卫挡住不再下发，
+  // 页面拿不到 workspaceId 就不会切工作区，只能干等 DSH 自己的会话恢复
+  // （restoreSelection 读「上次活动会话」→ 界面停一会儿后跳到别的工作区）。
+  // 幂等性：workspace/create 幂等；setWorkspaceId 只是 postMessage；页面侧对同一 id 有去重，
+  // 所以重复下发不会导致重复切换。同一时刻的并发重复由 syncInFlight 兜住。
+  let syncInFlight = false;
   async function syncWorkspaceOnce(): Promise<void> {
-    if (workspaceSynced) return;
+    if (syncInFlight) return;
     const root = workspaceRootGetter();
     if (root === undefined) {
       // M2：同步流程结束但没有可下发的工作区根（未打开文件夹/多根未解析）——
@@ -688,15 +695,17 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const snapshot = manager?.getSnapshot();
     if (!snapshot || snapshot.state !== 'ready' || !snapshot.url) return;
+    syncInFlight = true;
     try {
       const api = await createDshApiClient(snapshot.url, manager?.getSessionCookie() ?? undefined);
       const ws = await syncWorkspace(api, root);
-      workspaceSynced = true;
       void refreshSessionCwds(); // 预热会话 cwd 缓存（文件链接相对路径的首选基准）
       panel.setWorkspaceId(ws.workspaceId, ws.path);
       appendLog(`[bridge] workspace synced: ${ws.workspaceId} (${root})`);
     } catch (err) {
       appendLog(`[bridge] workspace sync failed: ${String(err)}`);
+    } finally {
+      syncInFlight = false;
     }
   }
 

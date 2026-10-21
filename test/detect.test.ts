@@ -195,10 +195,27 @@ test('带会话 Cookie 探测：200 + __DSH_BOOT__ → dsh（Cookie 头已送达
   }
 });
 
-test('带令牌但令牌错误（401）→ foreign', async () => {
+test('带令牌但令牌错误/过期（401 + dsh 认证文案）→ dsh-unauthenticated（不再静默判 foreign）', async () => {
   const { server, port } = await serve((_req, res) => {
     res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
     res.end('dsh web authentication required; reopen the URL printed by dsh web.\n');
+  });
+  try {
+    // dsh 的 launch token 每个进程重新随机生成、不落盘，dsh.externalToken 里填过的令牌
+    // 一旦该 dsh 重启就必然过期。旧行为把这种 401 判成 foreign（“非 dsh 程序占用”），
+    // 上层于是静默换端口另起一个 dsh —— 多窗口下表现为每个窗口各占一个端口，
+    // 且用户看不到「输入新令牌即可复用」的提示。现判 dsh-unauthenticated，交给上层
+    // 走 Cookie 复用或「输入令牌 / 换端口 / 重试」提示。
+    assert.equal(await probeService('127.0.0.1', port, 1000, 'WRONG'), 'dsh-unauthenticated');
+  } finally {
+    server.close();
+  }
+});
+
+test('带令牌 401 且响应体无 dsh 认证文案 → foreign（避免把他人服务误判为 dsh）', async () => {
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('401 Authorization Required');
   });
   try {
     assert.equal(await probeService('127.0.0.1', port, 1000, 'WRONG'), 'foreign');

@@ -1467,7 +1467,14 @@ export class ServiceManager {
   }
 
   /** 应用新配置；仅 host/port 变化且自启服务在跑时自动重启（其余项原地生效） */
-  reconfigure(opts: ManagerOptions): Promise<ServiceSnapshot> {
+  reconfigure(rawOpts: ManagerOptions): Promise<ServiceSnapshot> {
+    // 与构造函数同款归一化（见 constructor 注释）：空串/纯空白 externalToken = 未配置。
+    // 缺这一步时，在「已就绪」状态下清空 dsh.externalToken 会得到 authToken=''（而非 null）
+    // 且 sessionCookie 被置 null，ensureProxy 于是跳过建代理 → 当前窗口面板直接断开。
+    let opts: ManagerOptions =
+      rawOpts.externalToken !== undefined && rawOpts.externalToken.trim() === ''
+        ? { ...rawOpts, externalToken: undefined }
+        : rawOpts;
     const portActuallyChanged = opts.port !== this.originalPort;
     const hostChanged = this.opts.host !== opts.host;
     const targetChanged = hostChanged || portActuallyChanged;
