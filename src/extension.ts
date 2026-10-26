@@ -735,6 +735,10 @@ export function activate(context: vscode.ExtensionContext): void {
   // 幂等性：workspace/create 幂等；setWorkspaceId 只是 postMessage；页面侧对同一 id 有去重，
   // 所以重复下发不会导致重复切换。同一时刻的并发重复由 syncInFlight 兜住。
   let syncInFlight = false;
+  // 工作区同步失败的用户提示去重：每次 VS Code 会话最多提示一次。
+  // 为什么需要：syncWorkspaceOnce 每次握手都会跑，服务未就绪/无 cookie 等失败会反复发生，
+  // 每次都弹通知会刷屏；而「静默失败」正是本次要消除的问题（用户只看到会话落在错误工作区）。
+  let syncFailureNotified = false;
   async function syncWorkspaceOnce(): Promise<void> {
     if (syncInFlight) return;
     const root = workspaceRootGetter();
@@ -756,7 +760,14 @@ export function activate(context: vscode.ExtensionContext): void {
       panel.setWorkspaceId(ws.workspaceId, ws.path);
       appendLog(`[bridge] workspace synced: ${ws.workspaceId} (${root})`);
     } catch (err) {
-      appendLog(`[bridge] workspace sync failed: ${String(err)}`);
+      // 不再静默：工作区注册失败会让页面拿不到 workspaceId（新会话可能落在别的工作区），
+      // 是用户唯一能自查的信号面。日志始终记；通知按会话去重（首次失败才弹，防刷屏）。
+      const message = String(err);
+      appendLog(`[bridge] workspace sync failed: ${message}`);
+      if (!syncFailureNotified) {
+        syncFailureNotified = true;
+        void vscode.window.showWarningMessage(t('bridge.workspaceSyncFailed', { message }));
+      }
     } finally {
       syncInFlight = false;
     }

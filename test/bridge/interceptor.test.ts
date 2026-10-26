@@ -1065,7 +1065,7 @@ test('v0.3.4 未握手时 host.openPath 不拦截（普通浏览器保持原生�
   }
 });
 
-test('syncWorkspace：session.create 的 workspaceId 被覆盖为本窗口工作区（pre-fetch，须在 origFetch 前）', async () => {
+test('syncWorkspace：session/create（新斜杠格式）的 workspaceId 被覆盖为本窗口工作区', async () => {
   const calls: { input: unknown; init: any }[] = [];
   const fakeRealFetch = async (input: unknown, init: any) => {
     calls.push({ input, init });
@@ -1075,9 +1075,28 @@ test('syncWorkspace：session.create 的 workspaceId 被覆盖为本窗口工作
   try {
     b.apply();
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
-    // 下发本窗口工作区 id
     b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-suansuan' });
-    // 前端新建会话（自带全局最近工作区 id）
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'c', method: 'session/create', payload: { args: { request: { workspaceId: 'ws-global-recent' } } } });
+    await b.window.fetch('/api/session/create', { method: 'POST', body });
+    assert.equal(calls.length, 1, 'session/create 应到达后端');
+    const sent = JSON.parse(calls[0].init.body);
+    assert.equal(sent.payload.args.request.workspaceId, 'ws-suansuan', 'session/create 的 workspaceId 应覆盖为本窗口工作区');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('syncWorkspace：session.create（旧点号格式）的 workspaceId 被覆盖为本窗口工作区（向后兼容）', async () => {
+  const calls: { input: unknown; init: any }[] = [];
+  const fakeRealFetch = async (input: unknown, init: any) => {
+    calls.push({ input, init });
+    return jsonResponse(ACCEPT_BODY);
+  };
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
+    b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-suansuan' });
     const body = JSON.stringify({ type: 'client-request', rpcId: 'c', method: 'session.create', payload: { workspaceId: 'ws-global-recent' } });
     await b.window.fetch('/api/session.create', { method: 'POST', body });
     assert.equal(calls.length, 1, 'session.create 应到达后端');
@@ -1088,7 +1107,7 @@ test('syncWorkspace：session.create 的 workspaceId 被覆盖为本窗口工作
   }
 });
 
-test('syncWorkspace：未下发工作区时 session.create 保持原体不被篡改', async () => {
+test('syncWorkspace：未下发工作区时 session/create 保持原体不被篡改', async () => {
   const calls: { input: unknown; init: any }[] = [];
   const fakeRealFetch = async (input: unknown, init: any) => {
     calls.push({ input, init });
@@ -1098,11 +1117,11 @@ test('syncWorkspace：未下发工作区时 session.create 保持原体不被篡
   try {
     b.apply();
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', imageFallback: true });
-    const body = JSON.stringify({ type: 'client-request', rpcId: 'c', method: 'session.create', payload: { workspaceId: 'ws-other' } });
-    await b.window.fetch('/api/session.create', { method: 'POST', body });
-    assert.equal(calls.length, 1, 'session.create 应到达后端');
+    const body = JSON.stringify({ type: 'client-request', rpcId: 'c', method: 'session/create', payload: { args: { request: { workspaceId: 'ws-other' } } } });
+    await b.window.fetch('/api/session/create', { method: 'POST', body });
+    assert.equal(calls.length, 1, 'session/create 应到达后端');
     const sent = JSON.parse(calls[0].init.body);
-    assert.equal(sent.payload.workspaceId, 'ws-other', '未下发工作区时应保持原体');
+    assert.equal(sent.payload.args.request.workspaceId, 'ws-other', '未下发工作区时应保持原体');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }
@@ -1190,17 +1209,53 @@ test('syncWorkspace UI 切换：菜单不含目标项时静默放弃（不点、
 // ————— 方案 B：API 优先 + DOM 回退（v0.3.27）—————
 // 关键不变量：openWorkspace 只传第一参（绝不传第三参 agentPreset —— 会走 blank 复用分支）。
 
-/** 构造 mock ctx.uiWorkspace：记录 openWorkspace 的每次调用参数 */
-function mkApiStub(behavior: 'ok' | 'reject' | 'resolve-noop' = 'ok') {
+/** 构造 mock ctx.uiWorkspace：记录 openWorkspace 的每次调用参数
+ *  - behavior：'ok' 正常返回 | 'reject' 抛 unknown workspace（catalog 竞态） | 'resolve-noop' 返回 undefined
+ *  - catalog：可选，给出 `workspaces.list`（快照模型 + subscribe），用于验证 catalog 竞态分支；
+ *     items 传数组即「形状完好」的可判定快照（空数组 = 明确不含）。
+ */
+function mkApiStub(
+  behavior: 'ok' | 'reject' | 'resolve-noop' = 'ok',
+  catalog?: { items: Array<{ workspaceId: string }> },
+) {
   const calls: any[][] = [];
-  const stub = {
+  const listeners = new Set<() => void>();
+  const stub: Record<string, any> = {
     async openWorkspace(...args: any[]) {
       calls.push(args);
       if (behavior === 'reject') throw new Error('uiWorkspace.connectWorkspace: unknown workspace');
       return undefined;
     },
   };
-  return { stub, calls };
+  if (catalog) {
+    stub.workspaces = {
+      list: {
+        getSnapshot: () => ({ items: catalog.items }),
+        subscribe: (fn: () => void) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      },
+    };
+  }
+  return {
+    stub,
+    calls,
+    /** 模拟服务端推送：替换 catalog 内容并触发订阅回调（订阅唤醒路径） */
+    push(items: Array<{ workspaceId: string }>) {
+      catalog!.items = items;
+      for (const fn of [...listeners]) fn();
+    },
+  };
+}
+
+/**
+ * 桥接的重试上限/间隔在 factory 执行时读取（沙箱 window 上的覆盖点），
+ * 因此必须在 b.apply() **之前**设置：把生产默认 3×800ms 压到测试级（3×10ms）。
+ */
+function tuneSwitchRetry(b: any, max = 3, delayMs = 10) {
+  b.window.__dshBridgeSwitchRetryMax = max;
+  b.window.__dshBridgeSwitchRetryDelayMs = delayMs;
 }
 
 /** 抓页面→扩展的 bridgeWorkspaceSwitchResult 消息 */
@@ -1254,27 +1309,135 @@ test('方案 B：apply 补发 bridgeCaps（服务可能晚于握手，唯一让�
   }
 });
 
-test('方案 B：API reject → 一次性 DOM 回退，DOM 是终态不再补 API', async () => {
+test('方案 B：API reject（catalog 竞态类失败）→ 冷却重试到上限后一次性 DOM 回退', async () => {
   const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
   const b = loadBridge({ fetch: fakeRealFetch });
   try {
+    tuneSwitchRetry(b, 2, 10); // 上限 3 次调用（1 首调 + 2 重试）、10ms 冷却
     b.apply();
-    const api = mkApiStub('reject');
+    const api = mkApiStub('reject'); // 无 catalog：形状不可判定 → 不等待，直接调用并按竞态错误重试
     b.applyCtx({ uiWorkspace: api.stub });
     const menu = mkWorkspaceMenu(['one', 'two']);
     attachWorkspaceMenu(b, menu);
     const started = b.parentMessages.length;
     b.emitWin('message', { kind: 'bridgeHello', token: 'tok', workspaceSwitch: 'auto' });
     b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-1', workspacePath: '/ws/two' });
-    await new Promise((r) => setTimeout(r, 400)); // 等 API reject + DOM 轮询命中
-    assert.equal(api.calls.length, 1, 'API 失败只调用一次（不重试）');
-    assert.equal(menu.clicks.length, 1, 'API 失败应回退 DOM 并点击命中项');
+    await new Promise((r) => setTimeout(r, 400)); // 等重试链 + DOM 轮询命中
+    assert.equal(api.calls.length, 3, 'unknown workspace 属竞态失败：应重试到调用上限（1+2）');
+    assert.equal(menu.clicks.length, 1, '重试耗尽后应回退 DOM 并点击命中项');
     assert.equal(menu.clicks[0], 'two');
     const results = switchResults(b, started);
-    assert.deepEqual(results.map((m: any) => m.via), ['api', 'dom'], '两条路径都应回传结果');
+    assert.deepEqual(results.map((m: any) => m.via), ['api', 'dom'], '只回传最终结果（不逐次回传中间失败）');
     assert.equal(results[0].ok, false, 'API 失败态');
     assert.equal(results[0].reason, 'api-error');
     assert.equal(results[1].ok, true, 'DOM 回退成功态');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('catalog 竞态：目录明确不含该工作区时不得调用 openWorkspace，订阅到位后仅切一次', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    tuneSwitchRetry(b, 3, 30);
+    b.apply();
+    // catalog 形状完好但为空列表 = 明确不含该 id（workspace/create 已在宿主侧成功、推送尚未到达）
+    const api = mkApiStub('ok', { items: [] });
+    b.applyCtx({ uiWorkspace: api.stub });
+    const started = b.parentMessages.length;
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', workspaceSwitch: 'auto' });
+    b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-1', workspacePath: '/ws/one' });
+    await new Promise((r) => setTimeout(r, 15));
+    // 关键：catalog 明确缺此时调用 openWorkspace 必然抛 unknown workspace，
+    // 且 DSH 内部会 notify(createFailed) → 用户看到「创建会话失败」。故必须不调用。
+    assert.equal(api.calls.length, 0, 'catalog 明确不含时不得调用 openWorkspace（避免必抛 + 弹「创建会话失败」）');
+    api.push([{ workspaceId: 'ws-1' }]); // 服务端推送到达：订阅唤醒等待
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(api.calls.length, 1, 'catalog 到位后应恰好调用一次');
+    assert.equal(api.calls[0][0], 'ws-1');
+    assert.equal(api.calls[0].length, 1, '首次调用同样只传第一参');
+    const results = switchResults(b, started);
+    assert.deepEqual(results.map((m: any) => m.via), ['api']);
+    assert.equal(results[0].ok, true);
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('catalog 竞态：等到位仍缺失 → 不调用 API（报 catalog-missing），随后按既有语义回退 DOM', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    tuneSwitchRetry(b, 2, 10);
+    b.apply();
+    const api = mkApiStub('ok', { items: [] }); // 始终不含 → 等满预算后放弃调用
+    b.applyCtx({ uiWorkspace: api.stub });
+    const menu = mkWorkspaceMenu(['one']);
+    attachWorkspaceMenu(b, menu);
+    const started = b.parentMessages.length;
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', workspaceSwitch: 'auto' });
+    b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-1', workspacePath: '/ws/one' });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(api.calls.length, 0, '始终缺失时不得调用 openWorkspace（不弹「创建会话失败」）');
+    const results = switchResults(b, started);
+    assert.deepEqual(results.map((m: any) => m.via), ['api', 'dom'], '不可切 → 仍按既有语义一次性回退 DOM');
+    assert.equal(results[0].reason, 'catalog-missing', '失败原因须与「服务真报错」区分');
+    assert.equal(results[0].ok, false);
+    assert.equal(menu.clicks.length, 1, 'DOM 回退仍应完成切换（按路径命中）');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('catalog 竞态：等待期间新工作区下发 → 旧等待作废，绝不调用过期 id、不回退 DOM', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    tuneSwitchRetry(b, 3, 50);
+    b.apply();
+    const api = mkApiStub('ok', { items: [{ workspaceId: 'ws-B' }] }); // 只含新工作区
+    b.applyCtx({ uiWorkspace: api.stub });
+    const menu = mkWorkspaceMenu(['B']);
+    attachWorkspaceMenu(b, menu);
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', workspaceSwitch: 'auto' });
+    b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-A', workspacePath: '/ws/A' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(api.calls.length, 0, 'ws-A 尚不在 catalog：进入等待，未调用');
+    b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-B', workspacePath: '/ws/B' });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.deepEqual(api.calls.map((c: any[]) => c[0]), ['ws-B'], '旧代际的等待必须作废，绝不迟到切回 ws-A');
+    assert.equal(menu.clicks.length, 0, '旧工作区失败不得触发 DOM 回退（可能把 UI 切回旧工作区）');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('方案 B：非竞态 API 失败不重试（立即一次性 DOM 回退）', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    tuneSwitchRetry(b, 3, 10);
+    b.apply();
+    const calls: any[][] = [];
+    const stub = {
+      async openWorkspace(...args: any[]) {
+        calls.push(args);
+        throw new Error('session create failed: internal error');
+      },
+    };
+    b.applyCtx({ uiWorkspace: stub });
+    const menu = mkWorkspaceMenu(['one']);
+    attachWorkspaceMenu(b, menu);
+    const started = b.parentMessages.length;
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok', workspaceSwitch: 'auto' });
+    b.emitWin('message', { kind: 'bridgeSyncWorkspace', workspaceId: 'ws-1', workspacePath: '/ws/one' });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(calls.length, 1, '非竞态失败（服务真报错）不得重试');
+    const results = switchResults(b, started);
+    assert.deepEqual(results.map((m: any) => m.via), ['api', 'dom']);
+    assert.equal(results[0].reason, 'api-error');
+    assert.equal(menu.clicks.length, 1, '非竞态失败应回退 DOM');
   } finally {
     rmSync(b.outDir, { recursive: true, force: true });
   }

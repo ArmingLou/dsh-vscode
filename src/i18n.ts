@@ -89,6 +89,8 @@ const messages = {
     'bridge.neverAgain': "Don't Show Again",
     'bridge.uninstalled': 'DSH bridge uninstalled. Restart the DSH service for the change to take effect.',
     'bridge.uninstallFailed': 'Failed to uninstall DSH bridge: {message}',
+    'bridge.workspaceSyncFailed':
+      'Could not register this VS Code workspace folder with DSH: {message}. New sessions may open in the wrong workspace — check the DSH log (command "DSH: Show Logs").',
   },
   zh: {
     'panel.loading': '正在启动 DSH 服务…',
@@ -167,6 +169,8 @@ const messages = {
     'bridge.neverAgain': '不再提示',
     'bridge.uninstalled': 'DSH 桥接已卸载，重启 DSH 服务后生效。',
     'bridge.uninstallFailed': '卸载 DSH 桥接失败：{message}',
+    'bridge.workspaceSyncFailed':
+      '无法把本 VS Code 工作区注册到 DSH：{message}。新会话可能开在错误的工作区，详见 DSH 日志（命令「DSH: 显示日志」）。',
   },
 } as const;
 

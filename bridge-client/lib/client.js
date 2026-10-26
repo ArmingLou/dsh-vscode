@@ -152,6 +152,109 @@ window.__ModuleLoader__.load({
     // switchOutcome：最近一次切换的结果摘要（日志/回传用）。
     let switchOutcome = { via: "none", ok: false, reason: "not-attempted" };
 
+    // —— catalog 竞态重试（v0.3.33）——
+    // 背景（生产实测）：扩展经 HTTP workspace/create 新建工作区后**立刻**下发 bridgeSyncWorkspace，
+    // 而页面自己的 workspace catalog 快照可能还没收到服务端推送。此时 uiWorkspace.openWorkspace
+    // 会在 connectBlank 里抛 `unknown workspace <id>`，并且 DSH 内部还会
+    // notify({kind:'createFailed'}) ——用户看到的「创建会话失败」正是这条提示。
+    // 因此：① catalog 可读且**明确不含**该 id 时先不调用（调用必然抛错并弹提示），等它到位再切；
+    //       ② catalog 形状不可判定（DSH 演进）时照常调用，但仅在竞态类错误上延迟重试；
+    //       ③ 非竞态错误（服务真失败）不重试，立即按既有语义一次性回退 DOM。
+    // 上限/间隔可被测试经 window.__dshBridgeSwitchRetryMax / __dshBridgeSwitchRetryDelayMs 覆盖
+    // （在 factory 执行前设置；生产默认 3 / 800ms）。
+    const SWITCH_RETRY_MAX =
+      typeof window.__dshBridgeSwitchRetryMax === "number" && window.__dshBridgeSwitchRetryMax >= 0
+        ? window.__dshBridgeSwitchRetryMax
+        : 3;
+    const SWITCH_RETRY_DELAY_MS =
+      typeof window.__dshBridgeSwitchRetryDelayMs === "number" && window.__dshBridgeSwitchRetryDelayMs > 0
+        ? window.__dshBridgeSwitchRetryDelayMs
+        : 800;
+    // 切换代际：每次 activateWorkspace 递增。旧代际的等待/重试一经发现代际变化立即放弃，
+    // 避免「窗口已切到新工作区，旧工作区的迟到重试又把 UI 切回去」。
+    let switchGeneration = 0;
+
+    /** 竞态类失败判定：DSH 侧 connectBlank 的 unknown workspace 是唯一已知的「稍后会好」错误 */
+    function isCatalogLagError(error) {
+      const msg = String((error && error.message) || error || "").toLowerCase();
+      return msg.indexOf("unknown workspace") !== -1;
+    }
+
+    /** 最小延迟原语（重试冷却；定时器在真实浏览器与 vm 单测沙箱都存在） */
+    function delay(ms) {
+      return new Promise((resolve) => setTimeout(resolve, ms));
+    }
+
+    /**
+     * 只读探测页面 catalog 是否已含该工作区（不产生任何副作用）。
+     * 返回 true=已含 | false=**明确不含**（形状完好但无此 id，含空列表）| null=形状不可判定。
+     * 仅认可「items 是数组且每项含字符串 workspaceId」的形状：形状不符宁可 null，绝不误判为缺失
+     * （误判会让本可成功的 API 切换被降级为 DOM）。
+     * 注：空列表按「明确不含」处理——workspace/create 已在宿主侧成功，页面 catalog 却为空，
+     *     只可能是推送尚未到达；等一轮远优于调用一次必然抛错的 openWorkspace（会弹「创建会话失败」）。
+     */
+    function catalogHasWorkspace(workspaceId) {
+      try {
+        const ctrl = uiWorkspaceRef && uiWorkspaceRef.workspaces;
+        const model = ctrl && ctrl.list;
+        if (!model || typeof model.getSnapshot !== "function") return null;
+        const snap = model.getSnapshot();
+        if (!snap || !Array.isArray(snap.items)) return null;
+        for (const it of snap.items) {
+          if (!it || typeof it.workspaceId !== "string") return null; // 形状不符 → 不可判定
+        }
+        return snap.items.some((it) => it.workspaceId === workspaceId);
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * 等 catalog 出现该工作区：最多 steps 个延迟间隔；订阅 catalog 变更可提前唤醒（服务端推送到达即切，
+     * 不必等满一个间隔）。返回同 catalogHasWorkspace 的三态（true/false/null）。
+     * generation 变化时立即以 false 结束——等待不再属于任何人的切换请求。
+     */
+    function awaitCatalogPresence(workspaceId, generation, steps) {
+      return new Promise((resolve) => {
+        let remaining = steps;
+        let timer = null;
+        let unsubscribe = null;
+        let done = false;
+        const finish = (value) => {
+          if (done) return;
+          done = true;
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (unsubscribe) {
+            const off = unsubscribe;
+            unsubscribe = null;
+            try { off(); } catch { /* 退订失败不影响等待结果 */ }
+          }
+          resolve(value);
+        };
+        const evaluate = () => {
+          if (generation !== switchGeneration) { finish(false); return; }
+          const state = catalogHasWorkspace(workspaceId);
+          if (state !== false) { finish(state); return; } // true=已到位 / null=不可判定（不再空等）
+          if (remaining <= 0) { finish(false); return; }
+          remaining -= 1;
+          timer = setTimeout(evaluate, SWITCH_RETRY_DELAY_MS);
+        };
+        // 订阅 catalog 变更（workspaces.list 是快照模型，subscribe 是公开 API）：命中即提前结束等待。
+        // 订阅不可用（形状演进）时静默退回纯定时轮询，不影响切换语义。
+        try {
+          const model = uiWorkspaceRef && uiWorkspaceRef.workspaces && uiWorkspaceRef.workspaces.list;
+          if (model && typeof model.subscribe === "function") {
+            const off = model.subscribe(() => {
+              if (done || generation !== switchGeneration) return;
+              if (catalogHasWorkspace(workspaceId) === true) finish(true);
+            });
+            if (typeof off === "function") unsubscribe = off;
+          }
+        } catch { /* 订阅失败：退回定时轮询 */ }
+        evaluate(); // 立即评估一次：已到位则同步返回，不引入额外延迟
+      });
+    }
+
     // 向扩展回传切换结果（仅观测，扩展不做重试决策）
     function reportSwitchResult(result) {
       switchOutcome = { via: result.via, workspaceId: result.workspaceId, ...(result.ok !== undefined ? { ok: result.ok } : {}), ...(result.reason !== undefined ? { reason: result.reason } : {}) };
@@ -163,7 +266,7 @@ window.__ModuleLoader__.load({
     // API 路径：ctx.uiWorkspace.openWorkspace(workspaceId) —— 只传第一参（§2.2）。
     // 绝不传第三参：reuse 非 undefined 会走 blank 复用分支（依赖会话列表快照），
     // 与官方手工点击（只传 beforeOpen 或不传）行为不一致，且引入会话膨胀回归。
-    async function doApiSwitch(workspaceId) {
+    async function doApiSwitch(workspaceId, generation) {
       const openWorkspace = uiWorkspaceRef && typeof uiWorkspaceRef.openWorkspace === "function"
         ? uiWorkspaceRef.openWorkspace
         : null;
@@ -173,18 +276,49 @@ window.__ModuleLoader__.load({
         reportSwitchResult({ via: "api", ok: false, workspaceId, reason: "api-unavailable" });
         return false;
       }
-      try {
-        console.log("[dsh-vscode-bridge] workspace switch via api: id=" + workspaceId);
-        await openWorkspace.call(uiWorkspaceRef, workspaceId);
-        console.log("[dsh-vscode-bridge] workspace switch via api: done id=" + workspaceId);
-        reportSwitchResult({ via: "api", ok: true, workspaceId });
-        return true;
-      } catch (error) {
-        // reject（如 unknown workspace）：记 warn + 一次性 DOM 回退（§2.2）
-        console.warn("[dsh-vscode-bridge] workspace switch via api failed: id=" + workspaceId + " reason=" + String((error && error.message) || error));
-        reportSwitchResult({ via: "api", ok: false, workspaceId, reason: "api-error", error: String((error && error.message) || error) });
-        return false;
+      const callBudget = SWITCH_RETRY_MAX + 1; // 最多调用次数（含首次）：重试不放大成无限调用
+      let calls = 0;
+      let lastError = "";
+      while (calls < callBudget) {
+        if (generation !== switchGeneration) return false; // 已被更新的切换取代：静默放弃，不覆盖结果
+        // 调用前先看 catalog：明确不含该 id 时不调用——openWorkspace 必然抛 unknown workspace，
+        // 且 DSH 会弹「创建会话失败」提示，正是本次要消除的用户可见症状。
+        if (catalogHasWorkspace(workspaceId) === false) {
+          // 首次调用等满预算（catalog 通常毫秒级到位）；重试只再等一个间隔，避免无谓拖延
+          const state = await awaitCatalogPresence(workspaceId, generation, calls === 0 ? SWITCH_RETRY_MAX : 1);
+          if (generation !== switchGeneration) return false;
+          if (state === false) {
+            if (calls === 0) {
+              // 从未调用过且 catalog 仍明确不含：视为当前不可切（不调用、不弹错），交回调用方回退 DOM
+              console.warn("[dsh-vscode-bridge] workspace switch via api skipped: catalog-missing id=" + workspaceId);
+              reportSwitchResult({ via: "api", ok: false, workspaceId, reason: "catalog-missing" });
+              return false;
+            }
+            break; // 已调用过且 catalog 仍明确不含：再调用只会再弹一次提示，直接收手
+          }
+        }
+        // 重试间隔：两次调用之间至少冷却一个延迟间隔（订阅命中不改变该冷却）
+        if (calls > 0) {
+          await delay(SWITCH_RETRY_DELAY_MS);
+          if (generation !== switchGeneration) return false;
+        }
+        calls += 1;
+        try {
+          console.log("[dsh-vscode-bridge] workspace switch via api: id=" + workspaceId + (calls > 1 ? " (attempt " + calls + ")" : ""));
+          await openWorkspace.call(uiWorkspaceRef, workspaceId);
+          console.log("[dsh-vscode-bridge] workspace switch via api: done id=" + workspaceId);
+          reportSwitchResult({ via: "api", ok: true, workspaceId });
+          return true;
+        } catch (error) {
+          lastError = String((error && error.message) || error);
+          // 非竞态失败（服务真报错）或已到调用上限：不再重试，一次性 DOM 回退（§2.2）
+          if (!isCatalogLagError(error) || calls >= callBudget) break;
+          console.warn("[dsh-vscode-bridge] workspace switch via api retry " + calls + "/" + SWITCH_RETRY_MAX + ": id=" + workspaceId + " reason=" + lastError);
+        }
       }
+      console.warn("[dsh-vscode-bridge] workspace switch via api failed: id=" + workspaceId + " calls=" + calls + " reason=" + lastError);
+      reportSwitchResult({ via: "api", ok: false, workspaceId, reason: "api-error", error: lastError });
+      return false;
     }
 
     // DOM 路径：经 §2.6 契约入口，三态回传（unknown 不冒充成功）
@@ -203,6 +337,8 @@ window.__ModuleLoader__.load({
 
     // 统一分发（§2.2）：API 优先；服务未就绪立即 DOM；API 失败一次性回退 DOM。
     async function activateWorkspace() {
+      // 代际：本次调用之后的等待/重试都绑定它；更新的同步请求会使旧代际全部作废
+      const generation = ++switchGeneration;
       const workspaceId = bridgeWorkspaceId;
       if (workspaceId === "") {
         // M2：无 id 不切换不猜测（不得退回按目录名找的旧行为）
@@ -226,7 +362,13 @@ window.__ModuleLoader__.load({
       }
       if (apiReady && workspaceSwitchMode !== "dom") {
         // API 路径：成功即终态；失败一次性回退 DOM（DOM 是终态，之后不再补 API）
-        const ok = await doApiSwitch(workspaceId);
+        const ok = await doApiSwitch(workspaceId, generation);
+        // 等待期间若到来更新的同步请求（新的 workspaceId / 新代际），本次结果已过期：
+        // 不得写 lastActivated* 覆盖新代际状态，更不得把 UI 回退到 DOM（可能切回旧工作区）
+        if (generation !== switchGeneration) {
+          console.log("[dsh-vscode-bridge] workspace switch result dropped (superseded): id=" + workspaceId);
+          return;
+        }
         lastActivatedWorkspaceId = workspaceId;
         if (ok) {
           lastActivatedOk = true;
@@ -266,7 +408,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.3.31";
+    const BRIDGE_VERSION = "0.3.32";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -1037,22 +1179,42 @@ window.__ModuleLoader__.load({
         }
         // 工作区同步（必须在 origFetch 之前覆盖）：DSH 前端 session.create 总会带全局最近工作区的
         // workspaceId；多窗口共享同一 3080 时，须强制覆盖为本窗口工作区，否则新会话仍落旧工作区。
-        if (init && init.method === "POST" && typeof init.body === "string" && init.body !== "" && init.body.indexOf('"session.create"') !== -1) {
+        // 兼容两代协议：0.1.7+ 斜杠格式 "session/create" + workspaceId 在 payload.args.request 下；
+        // 旧版点号格式 "session.create" + workspaceId 在 payload 下。
+        const sessionCreateDot = '"session.create"';
+        const sessionCreateSlash = '"session/create"';
+        if (init && init.method === "POST" && typeof init.body === "string" && init.body !== "" && (init.body.indexOf(sessionCreateDot) !== -1 || init.body.indexOf(sessionCreateSlash) !== -1)) {
           try {
             const origWs = (init.body.match(/"workspaceId":"[^"]*"/) || [null])[0];
             if (bridgeWorkspaceId !== "") {
               if (init.body.indexOf('"workspaceId"') !== -1) {
                 init.body = init.body.replace(/"workspaceId":"[^"]*"/g, '"workspaceId":"' + bridgeWorkspaceId + '"');
               } else {
-                const patchIdx = init.body.indexOf('"session.create"');
-                const insertAfter = init.body.indexOf('"payload"', patchIdx);
-                const bracePos = insertAfter !== -1 ? init.body.indexOf('{', insertAfter) : -1;
-                if (bracePos !== -1) {
-                  init.body = init.body.slice(0, bracePos + 1) + '"workspaceId":"' + bridgeWorkspaceId + '",' + init.body.slice(bracePos + 1);
+                // 0.1.7+: workspaceId 在 payload.args.request 下；旧版在 payload 下
+                const methodStr = init.body.indexOf(sessionCreateSlash) !== -1 ? sessionCreateSlash : sessionCreateDot;
+                const patchIdx = init.body.indexOf(methodStr);
+                const argsIdx = init.body.indexOf('"args"', patchIdx);
+                if (argsIdx !== -1) {
+                  const requestIdx = init.body.indexOf('"request"', argsIdx);
+                  if (requestIdx !== -1) {
+                    const reqBrace = init.body.indexOf('{', requestIdx);
+                    if (reqBrace !== -1) {
+                      init.body = init.body.slice(0, reqBrace + 1) + '"workspaceId":"' + bridgeWorkspaceId + '",' + init.body.slice(reqBrace + 1);
+                    }
+                  }
+                }
+                // 兜底旧版：payload 直接下插
+                if (init.body.indexOf('"workspaceId"') === -1) {
+                  const insertAfter = init.body.indexOf('"payload"', patchIdx);
+                  const bracePos = insertAfter !== -1 ? init.body.indexOf('{', insertAfter) : -1;
+                  if (bracePos !== -1) {
+                    init.body = init.body.slice(0, bracePos + 1) + '"workspaceId":"' + bridgeWorkspaceId + '",' + init.body.slice(bracePos + 1);
+                  }
                 }
               }
             }
-            console.log("[dsh-vscode-bridge] session.create @ " + Date.now() + " bridgeWs=" + (bridgeWorkspaceId || "none") + " ws=" + (origWs || "none"));
+            const methodLabel = init.body.indexOf(sessionCreateSlash) !== -1 ? "session/create" : "session.create";
+            console.log("[dsh-vscode-bridge] " + methodLabel + " @ " + Date.now() + " bridgeWs=" + (bridgeWorkspaceId || "none") + " ws=" + (origWs || "none"));
           } catch { /* 覆盖失败不阻断 session.create */ }
         }
         const res = await origFetch(input, init);
@@ -1065,16 +1227,16 @@ window.__ModuleLoader__.load({
           // —— 对话生命周期：新建/删除会话或 prompt 观测到会话 id 变更 → 上一对话终止，清理临时图片 ——
           const method = parsed && typeof parsed.method === "string" ? parsed.method : "";
           const sessionId = payload && typeof payload.sessionId === "string" ? payload.sessionId : "";
-          if (method === "session.create") {
+          if (method === "session.create" || method === "session/create") {
             handleConversationEnd("新建", true);
           }
-          else if (method === "session.delete") handleConversationEnd("删除", true);
+          else if (method === "session.delete" || method === "session/delete") handleConversationEnd("删除", true);
           else if (sessionId !== "" && lastSeenSessionId !== "" && sessionId !== lastSeenSessionId) {
             handleConversationEnd("切换", false); // 保留当前消息刚捕获的图片（不清 imageCache）
           }
           if (sessionId !== "") lastSeenSessionId = sessionId;
           // 同会话继续发送消息：上一条消息的临时图模型已读完并已回答，立即删除（TTL 无需等待）
-          if (method === "session.prompt" && sessionId !== "") flushAllBatches("下一条消息");
+          if (method === "session.prompt" || method === "session/prompt") flushAllBatches("下一条消息");
           if (!payload || !Array.isArray(payload.content) || !isPromptWithImages(payload.content)) return res;
           const clone = res.clone();
           let respJson = null;
@@ -1140,7 +1302,10 @@ window.__ModuleLoader__.load({
           // 补切认领后立即清空 pending：防止未来新增 apply 调用点或 HMR 重入导致对同一 id 重复补切
           pendingWorkspaceId = "";
           console.log("[dsh-vscode-bridge] workspace switch compensate via api: id=" + compensateId);
-          void doApiSwitch(compensateId).then((ok) => {
+          // 补切绑定当前代际：期间若有更新的同步请求（新 workspaceId），本次补切结果作废
+          const compensateGeneration = switchGeneration;
+          void doApiSwitch(compensateId, compensateGeneration).then((ok) => {
+            if (compensateGeneration !== switchGeneration) return;
             lastActivatedWorkspaceId = compensateId;
             lastActivatedOk = ok;
           });
