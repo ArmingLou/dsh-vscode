@@ -1119,7 +1119,7 @@ test('三选一「按原流程重试」：实例仍在占用 → 重弹三选一
   h.manager.dispose();
 });
 
-test('决策等待期间不落任何回退（dismiss 循环由回调负责重弹）：未选择则不换端口、不 spawn、不报失败', async () => {
+test('决策等待期间不落任何回退：未选择则不换端口、不 spawn、不报失败', async () => {
   // holder 对象：闭包内赋值 + 事后取用（TS 对 let 闭包捕获的流窄化不随调用重置，对象属性则重置）
   const askState: { resolve: ((d: PortConflictDecision) => void) | undefined } = { resolve: undefined };
   const h = makeHarness(undefined, {
@@ -1179,6 +1179,124 @@ test('崩溃自愈宽限耗尽 → 三选一「输入令牌重试」：令牌有
   assert.equal(h.manager.getTarget().port, 3080, '不应换端口');
   assert.equal(h.spawnCount, 1, '崩溃后不再 spawn');
   assert.deepEqual(h.persistTokenCalls, ['WINNER-TOKEN'], '验证有效后应回调持久化 dsh.externalToken');
+  h.manager.dispose();
+});
+
+test('三选一取消（cancel）：不再重弹，状态 idle，askPortConflict 只调用一次', async () => {
+  const askCalls: unknown[] = [];
+  const h = makeHarness(undefined, {
+    askPortConflict: async (info) => {
+      askCalls.push(info);
+      return { kind: 'cancel' };
+    },
+  });
+  h.probeQueue = ['dsh-unauthenticated'];
+  h.states.length = 0;
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'idle', '取消后应回到 idle');
+  assert.equal(askCalls.length, 1, '取消应只弹一次，不得重弹');
+  assert.equal(h.spawnCount, 0, '不应 spawn');
+  assert.equal(h.manager.getTarget().port, 3080, '不应换端口');
+  assert.deepEqual(h.states, ['detecting', 'idle'], '不残留 detecting/starting/waiting');
+  h.manager.dispose();
+});
+
+test('取消后再次 ensureRunning()（不得清记忆）：短路守卫生效，不再探测也不再弹窗', async () => {
+  const askCalls: unknown[] = [];
+  let probeCount = 0;
+  const h = makeHarness(undefined, {
+    askPortConflict: async (info) => {
+      askCalls.push(info);
+      return { kind: 'cancel' };
+    },
+    probeService: async () => {
+      probeCount++;
+      return 'dsh-unauthenticated';
+    },
+  });
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'idle');
+  assert.equal(probeCount, 1);
+  assert.equal(askCalls.length, 1);
+  h.states.length = 0;
+  const s2 = await h.manager.ensureRunning();
+  assert.equal(s2.state, 'idle', '短路守卫应直接返回 idle');
+  assert.equal(askCalls.length, 1, 'ensureRunning 不得清记忆，不应再次弹窗');
+  assert.equal(probeCount, 1, '短路守卫应跳过探测');
+  assert.deepEqual(h.states, ['idle'], '守卫在 set detecting 之前短路，面板不闪 loading');
+  h.manager.dispose();
+});
+
+test('取消后 restart()：清除记忆并重新探测', async () => {
+  const askCalls: unknown[] = [];
+  let probeCount = 0;
+  const h = makeHarness(undefined, {
+    askPortConflict: async (info) => {
+      askCalls.push(info);
+      return { kind: 'cancel' };
+    },
+    probeService: async () => {
+      probeCount++;
+      return 'dsh-unauthenticated';
+    },
+  });
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'idle');
+  const s2 = await h.manager.restart();
+  assert.equal(s2.state, 'idle', 'restart 后仍无可用实例应回到 idle');
+  assert.equal(askCalls.length, 2, 'restart 应清除记忆并再次弹窗');
+  assert.equal(probeCount, 2, 'restart 应重新探测');
+  h.manager.dispose();
+});
+
+test('取消后 clearConflictAbandoned() + ensureRunning()：可重新探测', async () => {
+  const askCalls: unknown[] = [];
+  let probeCount = 0;
+  const h = makeHarness(undefined, {
+    askPortConflict: async (info) => {
+      askCalls.push(info);
+      return { kind: 'cancel' };
+    },
+    probeService: async () => {
+      probeCount++;
+      return 'dsh-unauthenticated';
+    },
+  });
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'idle');
+  assert.equal(probeCount, 1, '首次应探测');
+  assert.equal(askCalls.length, 1, '首次应弹窗');
+  h.manager.clearConflictAbandoned();
+  const s2 = await h.manager.ensureRunning();
+  assert.equal(s2.state, 'idle');
+  assert.equal(probeCount, 2, '清记忆后应重新探测');
+  assert.equal(askCalls.length, 2, '清记忆后应再次弹窗');
+  h.manager.dispose();
+});
+
+test('崩溃自愈路径取消：同样走 abandoned → idle，不换端口不重弹', async () => {
+  const askCalls: unknown[] = [];
+  let crashed = false;
+  const h = makeHarness(undefined, {
+    cookieGraceDelayMs: 1,
+    askPortConflict: async (info) => {
+      askCalls.push(info);
+      return { kind: 'cancel' };
+    },
+    probeService: async (_host, port) => {
+      if (port === 3080) return crashed ? 'dsh-unauthenticated' : 'down';
+      return 'down';
+    },
+  });
+  const p = h.manager.ensureRunning();
+  await new Promise((r) => setTimeout(r, 1));
+  crashed = true;
+  h.child?.emitExit(1);
+  const s = await p;
+  assert.equal(s.state, 'idle', '崩溃自愈路径取消后应 idle');
+  assert.equal(h.manager.getTarget().port, 3080, '不应换端口');
+  assert.equal(askCalls.length, 1, '只弹一次');
+  assert.equal(h.spawnCount, 1, '崩溃前 spawn 一次');
   h.manager.dispose();
 });
 

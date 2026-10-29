@@ -510,7 +510,7 @@ export function activate(context: vscode.ExtensionContext): void {
       return 'cancel';
     },
     // 端口冲突强制三选一（dsh-unauthenticated 且 Cookie 复用落空时）：
-    // modal 弹窗，ESC/关闭立即重弹直到用户明确选择；等待期间不落任何回退。
+    // modal 弹窗，ESC/关闭返回 cancel（不再重弹）；等待期间不落任何回退。
     askPortConflict: async (info) => {
       const authority = `${info.host}:${info.port}`;
       const enterToken = t('conflict.enterToken');
@@ -552,7 +552,8 @@ export function activate(context: vscode.ExtensionContext): void {
           appendLog(`[process] 用户选择按原流程重试（重新探测 ${authority}）`);
           return { kind: 'retry' };
         }
-        // ESC / 关闭弹窗：立即重新弹出三选一（循环直到明确选择，不落任何回退）
+        appendLog(`[process] 用户取消端口冲突三选一 → 本窗口不再重试，面板保持断开，可点「重新连接」恢复`);
+        return { kind: 'cancel' };
       }
     },
     // 「输入令牌重试」验证有效（303 命中）后：写入 dsh.externalToken 设置（用户级），

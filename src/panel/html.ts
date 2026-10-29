@@ -379,7 +379,8 @@ export function stoppedPage(t: T, ctx: PageCtx): string {
     t('status.stopped'),
     '',
     `<div class="center"><p>${t('status.stopped')}</p>
-<button data-action="reconnect">${t('panel.reconnect')}</button></div>`,
+<button data-action="reconnect">${t('panel.reconnect')}</button>
+<button data-action="showLogs">${t('panel.showLogs')}</button></div>`,
   );
 }
 

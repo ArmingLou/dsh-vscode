@@ -8,6 +8,13 @@ import { spawnSync } from 'node:child_process';
 import { probeService } from '../../src/service/detect';
 import { createProcessRunner } from '../../src/service/process';
 import { ServiceManager } from '../../src/service/manager';
+import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+const dshHome = join(tmpdir(), `dsh-test-${process.pid}`);
+mkdirSync(dshHome, { recursive: true });
+process.env.DSH_HOME = dshHome;
 
 /** 取一个当前空闲的随机端口 */
 function freePort(): Promise<number> {

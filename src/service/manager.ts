@@ -96,7 +96,8 @@ export interface PortConflictInfo {
 export type PortConflictDecision =
   | { kind: 'token'; token: string }
   | { kind: 'other-port' }
-  | { kind: 'retry' };
+  | { kind: 'retry' }
+  | { kind: 'cancel' };
 
 /** 注入依赖 */
 export interface ManagerDeps {
@@ -108,9 +109,10 @@ export interface ManagerDeps {
   onPortFallback?: (requestedPort: number, fallbackPort: number) => void;
   /**
    * 端口冲突强制决策回调（dsh-unauthenticated 且 Cookie 复用落空、autoStart=true 时）：
-   * 扩展里弹 modal 三选一——「输入令牌重试」/「使用其他端口启动实例」/「按原流程重试」，
-   * ESC/关闭必须重弹直到用户明确选择（等待期间不落任何回退）；令牌输入与归一化也在
-   * 回调内完成，选择 'token' 时返回归一化后的令牌交由 manager 验证。
+   * 扩展里弹 modal 四选一——「输入令牌重试」/「使用其他端口启动实例」/「按原流程重试」/
+   * cancel（ESC 或关闭弹窗必须返回 `{kind:'cancel'}`，不得重弹；manager 收到后进入
+   * 会话级 abandoned 记忆，恢复入口为 `clearConflictAbandoned()`）；
+   * 令牌输入与归一化也在回调内完成，选择 'token' 时返回归一化后的令牌交由 manager 验证。
    * 未注入时维持旧行为：直接走「自动换端口」回退（旧装配/部分单测）。
    */
   askPortConflict?: (info: PortConflictInfo) => Promise<PortConflictDecision>;
@@ -339,10 +341,11 @@ const defaultExternalProcess = {
 
 /** resolvePortConflict 的内部结果（manager 私有流转，不对外） */
 export type PortConflictResolution =
-  | { outcome: 'reused' }   // 已以用户令牌复用进入 ready
-  | { outcome: 'retry' }    // 调用方完整重跑探测决策
-  | { outcome: 'fallback' } // 调用方走「自动换端口」回退
-  | { outcome: 'stopped' }; // 决策等待期间被叫停：保持 stop() 已设置的 idle
+  | { outcome: 'reused' }    // 已以用户令牌复用进入 ready
+  | { outcome: 'retry' }     // 调用方完整重跑探测决策
+  | { outcome: 'fallback' }  // 调用方走「自动换端口」回退
+  | { outcome: 'stopped' }   // 决策等待期间被叫停：保持 stop() 已设置的 idle
+  | { outcome: 'abandoned' }; // 用户放弃（取消弹窗）：会话级记住，不再探测/弹窗
 
 export class ServiceManager {
   private snapshot: ServiceSnapshot = { state: 'idle', url: null, embedUrl: null, error: null, owned: false };
@@ -383,6 +386,12 @@ export class ServiceManager {
    * 新一轮子进程生命周期重新决策）。
    */
   private skipExitKill = false;
+  /** 用户放弃端口冲突弹窗后会话级记忆（host:port 匹配时短路探测，不再弹窗）；
+   *  restart() / clearConflictAbandoned()（面板重连、重试）/ reconfigure 目标变更时清除；
+   *  ensureRunning 不得清除（否则记忆被绕过、重新弹窗）。 */
+  private conflictAbandoned: { host: string; port: number } | null = null;
+  /** 短路守卫日志去重：已为当前 conflictAbandoned 打过日志后置位，避免 ensureRunning 反复命中时刷屏 */
+  private conflictAbandonLogged = false;
   /**
    * 共享使用迹象（F5 守卫）：本会话 registerSelf 成功过、或 pruneDeadUsers 快照曾见过
    * 其他存活使用者。置位后 exit 钩子在 skipExitKill=false 时也跳过兜底杀——退出清理
@@ -517,6 +526,8 @@ export class ServiceManager {
   restart(): Promise<ServiceSnapshot> {
     if (this.op) return this.op;
     this.stopRequested = false; // 新一轮启动流程重置停止标志
+    this.conflictAbandoned = null; // 用户显式操作：清除放弃记忆，允许重新探测
+    this.conflictAbandonLogged = false;
     this.op = (async () => {
       await this.stopOwned();
       return this.doStart();
@@ -524,6 +535,12 @@ export class ServiceManager {
       this.op = null;
     });
     return this.op;
+  }
+
+  /** 清除端口冲突放弃记忆（面板重连 / 显式重试时调用） */
+  clearConflictAbandoned(): void {
+    this.conflictAbandoned = null;
+    this.conflictAbandonLogged = false;
   }
 
   /**
@@ -913,6 +930,15 @@ export class ServiceManager {
    *                            达到上限后不再换端口，直接报启动崩溃，防止死循环）
    */
   private async doStart(portFallbackRounds = 0): Promise<ServiceSnapshot> {
+    if (this.conflictAbandoned
+      && this.conflictAbandoned.host === this.opts.host
+      && this.conflictAbandoned.port === this.opts.port) {
+      if (!this.conflictAbandonLogged) {
+        this.deps.log(`[process] 短路守卫：${this.opts.host}:${this.opts.port} 已被用户放弃，跳过探测，面板保持断开`);
+        this.conflictAbandonLogged = true;
+      }
+      this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
+      return this.getSnapshot();    }
     let probe: ProbeResult;
     for (;;) {
       this.set({ state: 'detecting', error: null });
@@ -943,9 +969,14 @@ export class ServiceManager {
         // 未注入决策回调时维持旧行为：直接走下方「自动换端口」回退。
         if (this.opts.autoStart) {
           const decision = await this.resolvePortConflict();
+          if (decision.outcome === 'abandoned') {
+            this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
+            return this.getSnapshot();
+          }
           if (decision.outcome === 'reused' || decision.outcome === 'stopped') return this.getSnapshot();
           if (decision.outcome === 'retry') continue; // 完整重跑探测决策
-          // 'fallback'（选择「使用其他端口」）→ 落入下方换端口回退
+          // decision.outcome === 'fallback'：落入下方换端口回退
+          // 新增 outcome 变体必须在此处显式处理，否则会静默落入 fallback
         }
       }
       break;
@@ -1154,9 +1185,14 @@ export class ServiceManager {
           if (this.stopRequested) return this.getSnapshot(); // 宽限重试期间被叫停
           if (this.opts.autoStart) {
             const decision = await this.resolvePortConflict();
+            if (decision.outcome === 'abandoned') {
+              this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
+              return this.getSnapshot();
+            }
             if (decision.outcome === 'reused' || decision.outcome === 'stopped') return this.getSnapshot();
             if (decision.outcome === 'retry') return this.doStart(portFallbackRounds); // 完整重跑探测决策
-            // 'fallback'（选择「使用其他端口」）→ 落入下方换端口重启
+            // decision.outcome === 'fallback'：落入下方换端口重启
+            // 新增 outcome 变体必须在此处显式处理，否则会静默落入 fallback
           }
         }
         // 换端口重启：端口在启动期间被抢占，自动改用第一个空闲端口（仅本次会话，
@@ -1266,7 +1302,9 @@ export class ServiceManager {
    *   经 onPersistExternalToken 把确认有效的令牌持久化到 dsh.externalToken 设置（用户级）；
    *   未命中 → 携 tokenAttemptFailed 重弹三选一（提示令牌无效或实例已变化）；
    * - 'retry'：返回 retry，调用方完整重跑探测决策（实例可能已消失 → 原端口自启）；
-   * - 'other-port'：返回 fallback，调用方走「自动换端口」回退（仅此选择才换端口）。
+   * - 'other-port'：返回 fallback，调用方走「自动换端口」回退（仅此选择才换端口）；
+   * - 'cancel'：用户放弃（ESC/关闭弹窗），写入 conflictAbandoned 会话级记忆后返回 abandoned，
+   *   调用方直接进入 idle（不再重弹、不再探测）；恢复入口为 clearConflictAbandoned()。
    * 未注入 askPortConflict 时直接返回 fallback（维持既有自动回退行为，旧装配/单测）。
    * 决策等待期间被叫停（stopRequested）返回 stopped：调用方保持 stop() 已设置的 idle，
    * 绝不落任何回退；isCancelled 供回调在用户交互间隙检测叫停并停止重弹。
@@ -1307,8 +1345,18 @@ export class ServiceManager {
         continue;
       }
       if (decision.kind === 'retry') return { outcome: 'retry' };
-      return { outcome: 'fallback' };
+      if (decision.kind === 'cancel') {
+        this.deps.log(`[process] 用户取消端口冲突决策（${this.opts.host}:${this.opts.port}），本窗口放弃连接，面板保持断开`);
+        this.conflictAbandoned = { host: this.opts.host, port: this.opts.port };
+        return { outcome: 'abandoned' };
+      }
+      if (decision.kind === 'other-port') return { outcome: 'fallback' };
+      return this.assertNeverKind(decision);
     }
+  }
+
+  private assertNeverKind(x: never): never {
+    throw new Error(`Unhandled PortConflictDecision.kind: ${x as string}`);
   }
 
   /** 持久化会话 Cookie（尽力而为：失败仅记日志，不影响启动流程） */
@@ -1621,6 +1669,8 @@ export class ServiceManager {
     }
     this.opts = opts;
     if (targetChanged) {
+      this.conflictAbandoned = null; // 端口/主机变更：旧记忆不适用，清除避免误短路
+      this.conflictAbandonLogged = false;
       if (this.child) return this.restart();
       // 复用外部服务时只更新地址展示，实际可达性由下次 ensureRunning 重新探测
       if (this.snapshot.state === 'ready') {

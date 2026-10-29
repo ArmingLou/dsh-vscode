@@ -149,6 +149,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private onMessage(msg: PanelMessage): void {
     switch (msg.type) {
       case 'retry':
+        this.manager.clearConflictAbandoned();
         void this.manager.ensureRunning();
         break;
       case 'reconnect': {
@@ -157,6 +158,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         // （state==='ready' 直接返回），不会重建已被停掉的嵌入代理。
         const wasDetached = this.detached;
         this.detached = false;
+        this.manager.clearConflictAbandoned(); // 用户显式重连：清除放弃记忆，允许重新探测
         if (wasDetached && this.manager.getSnapshot().state === 'ready') {
           void this.manager.ensureEmbed().then(() => {
             if (!this.detached) this.render(); // 重连期间未被再次断开才恢复渲染

@@ -6,6 +6,13 @@ import http from 'node:http';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+
+const dshHome = join(tmpdir(), `dsh-test-${process.pid}`);
+mkdirSync(dshHome, { recursive: true });
+process.env.DSH_HOME = dshHome;
 
 function freePort(): Promise<number> {
   return new Promise((resolve) => {

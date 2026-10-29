@@ -28,6 +28,7 @@ test('disconnectedPage 与 stoppedPage 都包含重连按钮', () => {
   const s = stoppedPage(t, ctx());
   assert.ok(d.includes('data-action="reconnect"'));
   assert.ok(s.includes('data-action="reconnect"'));
+  assert.ok(s.includes('data-action="showLogs"'), 'stoppedPage 查看日志按钮');
 });
 
 test('detachedPage（手动断开占位页）：双语文案 + 重新连接/查看日志按钮，不含 iframe', () => {
