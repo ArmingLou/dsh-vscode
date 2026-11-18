@@ -1,3 +1,16 @@
+## [0.3.34] - 2026-11-18
+
+### 修复
+
+- **修复「扩展宿主被系统内存回收重启后无法重连仍在运行的 dsh web」**：launch token 只存内存不落盘，宿主重启后丢失，而 3080 端口上的 dsh web 仍在运行，导致重连失败并弹端口冲突框。现新增持久化「最后一次启动令牌」（globalState，键 `dsh.lastLaunchToken@host:port`，跨窗口/宿主重启后仍在，配合新设置 `dsh.rememberLaunchToken` 默认开启）。启动令牌绝不写回 `dsh.externalToken`；日志不打印令牌值。
+- **统一连接阶梯**：所有连接入口（面板打开/重新连接/错误页重试/重启服务/正常启动/崩溃自愈）一律 ①先用持久化会话 Cookie 直连 → ②失败后用持久化启动令牌自动重试一次 → ③仍失败才进入原端口冲突弹窗；弹窗 retry 重跑完整阶梯，取消语义不变（conflictAbandoned + idle，短路守卫使后续不探测）。
+- **修复「瞬时探测失败误删持久化凭据」**：会话 Cookie 与启动令牌仅在 dsh 明确 401（dsh-unauthenticated）时清除，3s 超时/网络错误（down）时保留——宿主被回收重启的瞬间首探极易超时，误删会导致后续重连只能弹窗。
+- **修复 lastToken 复用成功后 restart()/stop()+重连会把已验证令牌覆盖为 null、面板 ready 却 401 白屏的回归**：`doStart` 'dsh' 分支改为 `this.authToken = this.authToken ?? this.opts.externalToken ?? null`，保留已验证的内存令牌不被覆盖。
+
+### 测试
+
+- 新增/更新用例覆盖：宿主重启模拟（新 manager、lastToken 自动连上、owned=false、不写 externalToken）；cookie+lastToken 都无效 → 弹窗不无限循环；弹窗输入 token 成功 → lastToken 保存；弹窗取消 → conflictAbandoned 短路守卫；崩溃自愈宽限循环（真实 spawn+emitExit）以 lastToken 连上；rememberLaunchToken=false 开关关闭；cookie/lastToken 探测 down 保留凭据 vs dsh-unauthenticated 清除凭据；lastToken 复用后 restart()/stop()+重连回归（防 401 坏页）。最终 422 条全绿。
+
 ## [0.3.31] - 2026-10-20
 
 ### 修复

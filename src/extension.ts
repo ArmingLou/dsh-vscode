@@ -7,7 +7,7 @@ import { initI18n, t } from './i18n';
 import { readConfig, normalizeExternalToken, type DshConfig } from './config';
 import { probeService } from './service/detect';
 import { createProcessRunner, findInPath, resolveLoginShellPath, mergePath, findInPathPosix, scanCommonDshLocations, defaultExecSync, type ResolveResult } from './service/process';
-import { ServiceManager, type ManagerOptions, type SessionCookieStore, type OwnerPidStore, type UsersStore, type UsersRecord } from './service/manager';
+import { ServiceManager, type ManagerOptions, type SessionCookieStore, type LastTokenStore, type OwnerPidStore, type UsersStore, type UsersRecord } from './service/manager';
 import { DshPanelProvider } from './panel/provider';
 import { StatusBarController } from './statusbar';
 import { resolveWorkspaceRoot } from './workspaceRoot';
@@ -69,6 +69,7 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     executablePath: config.executablePath,
     openInBrowser: config.openInBrowser,
     externalToken: config.externalToken, // 复用外部已启动实例的访问令牌（dsh.externalToken）
+    rememberLaunchToken: config.rememberLaunchToken, // 记住并自动重试最后一次启动令牌（dsh.rememberLaunchToken）
     timeoutMs: 3000,
     pollMs: 500,
   };
@@ -379,6 +380,23 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
 
+  /** globalState 键：持久化最后一次启动令牌（按 authority 分键，跨窗口共享，与 Cookie 同构） */
+  const lastLaunchTokenKey = (host: string, port: number): string => `dsh.lastLaunchToken@${host}:${port}`;
+  /**
+   * 最后一次启动令牌持久化：接 context.globalState（用户级存储，跨窗口共享）。
+   * 扩展宿主被内存回收重启后，authToken/sessionCookie 丢失（内存态），而 dsh web 仍在原端口存活；
+   * 持久化令牌让新宿主实例能自动重连到残留实例，无需弹窗。安全边界见 LastTokenStore 接口文档。
+   */
+  const lastTokenStore: LastTokenStore = {
+    load: (host, port) => context.globalState.get<string>(lastLaunchTokenKey(host, port)) ?? null,
+    save: async (host, port, token) => {
+      await context.globalState.update(lastLaunchTokenKey(host, port), token);
+    },
+    clear: async (host, port) => {
+      await context.globalState.update(lastLaunchTokenKey(host, port), undefined);
+    },
+  };
+
   /** globalState 键：自启 dsh 子进程 pid 的跨窗口记录（键形仿 cookie 的 dsh.proxyCookie@host:port） */
   const ownerPidKey = (host: string, port: number): string => `dsh.ownerPid@${host}:${port}`;
   /**
@@ -431,6 +449,7 @@ export function activate(context: vscode.ExtensionContext): void {
       void vscode.window.showInformationMessage(t('msg.portFallback', { port: requested, fallback }));
     },
     cookieStore,
+    lastTokenStore,
     ownerStore,
     usersStore,
     // 复用窗口「停止服务」遇到「另一窗口启动的共享服务」时的决策对话框（modal 三选一，

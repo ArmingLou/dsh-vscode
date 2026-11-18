@@ -12,7 +12,7 @@ test('合法配置原样通过', () => {
     host: 'localhost', port: 4000, autoStart: false, stopOnExit: false, extraArgs: ['--trusted-host', 'x:1'],
     bridgeEnabled: true, workspaceRootIndex: 0, silenceWarning: false, executablePath: '',
     openInBrowser: false, remoteEnabled: false, imageFallback: true, shortcuts: DEFAULTS.shortcuts,
-    externalToken: '', workspaceSwitch: 'auto',
+    externalToken: '', rememberLaunchToken: true, workspaceSwitch: 'auto',
   });
 });
 
@@ -123,6 +123,23 @@ test('v0.3.0 新设置非布尔值回退默认（不记错误）', () => {
   assert.equal(r2.errors.length, 0);
   assert.equal(r3.errors.length, 0);
   assert.equal(r4.errors.length, 0);
+});
+
+// —— rememberLaunchToken 设置 ——
+test('rememberLaunchToken 缺省值 true', () => {
+  const r = normalizeConfig({});
+  assert.equal(r.config.rememberLaunchToken, true);
+});
+
+test('rememberLaunchToken 合法布尔值原样通过', () => {
+  assert.equal(normalizeConfig({ rememberLaunchToken: true }).config.rememberLaunchToken, true);
+  assert.equal(normalizeConfig({ rememberLaunchToken: false }).config.rememberLaunchToken, false);
+});
+
+test('rememberLaunchToken 非布尔值回退默认 true（不记错误）', () => {
+  const r = normalizeConfig({ rememberLaunchToken: 'yes' as unknown as boolean });
+  assert.equal(r.config.rememberLaunchToken, true);
+  assert.equal(r.errors.length, 0);
 });
 
 // —— v0.3.2 快捷键映射设置：dsh.bridge.shortcuts ——

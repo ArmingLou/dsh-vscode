@@ -33,6 +33,8 @@ export interface RawDshConfig {
    * 接受完整 URL（`http://host:port/?token=XXX`）或纯令牌字符串，自动归一化。
    */
   externalToken?: string;
+  /** 是否记住并自动重试「最后一次启动令牌」（对应设置 dsh.rememberLaunchToken，默认 true） */
+  rememberLaunchToken?: boolean;
   /**
    * 工作区自动切换路径（dsh.bridge.workspaceSwitch）：
    * auto（默认，uiWorkspace API 优先 + DOM 回退）/ api（强制 API）/
@@ -66,6 +68,8 @@ export interface DshConfig {
   shortcuts: Record<string, string>;
   /** 外部已启动 dsh web 服务的访问令牌（空串 = 未配置；已归一化为纯令牌） */
   externalToken: string;
+  /** 是否记住并自动重试「最后一次启动令牌」 */
+  rememberLaunchToken: boolean;
   /** 工作区自动切换路径（auto/api/dom，已校验） */
   workspaceSwitch: 'auto' | 'api' | 'dom';
 }
@@ -103,6 +107,7 @@ export const DEFAULTS: DshConfig = {
   imageFallback: true,
   shortcuts: DEFAULT_SHORTCUTS,
   externalToken: '',
+  rememberLaunchToken: true,
   workspaceSwitch: 'auto',
 };
 
@@ -187,6 +192,9 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
   const externalToken =
     typeof raw.externalToken === 'string' ? normalizeExternalToken(raw.externalToken) : DEFAULTS.externalToken;
 
+  // 是否记住最后一次启动令牌：仅接受布尔，否则回退默认 true（不记错误）
+  const rememberLaunchToken = typeof raw.rememberLaunchToken === 'boolean' ? raw.rememberLaunchToken : DEFAULTS.rememberLaunchToken;
+
   // v0.3.0 新布尔设置：沿用 bridgeEnabled 的缺省处理——仅接受布尔，否则回退默认（不记错误）
   const openInBrowser = typeof raw.openInBrowser === 'boolean' ? raw.openInBrowser : DEFAULTS.openInBrowser;
   const remoteEnabled = typeof raw.remoteEnabled === 'boolean' ? raw.remoteEnabled : DEFAULTS.remoteEnabled;
@@ -227,7 +235,7 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
     config: {
       host, port, autoStart, stopOnExit, extraArgs, bridgeEnabled, workspaceRootIndex,
       silenceWarning, executablePath, openInBrowser, remoteEnabled, imageFallback, shortcuts,
-      externalToken, workspaceSwitch,
+      externalToken, rememberLaunchToken, workspaceSwitch,
     },
     errors,
   };
@@ -251,6 +259,7 @@ export function readConfig(): { config: DshConfig; errors: string[] } {
     imageFallback: ws.get<boolean>('image.fallback'),
     shortcuts: ws.get<Record<string, string>>('bridge.shortcuts'),
     externalToken: ws.get<string>('externalToken'),
+    rememberLaunchToken: ws.get<boolean>('rememberLaunchToken'),
     workspaceSwitch: ws.get<string>('bridge.workspaceSwitch'),
   });
 }

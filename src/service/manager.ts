@@ -50,6 +50,11 @@ export interface ManagerOptions {
    * （探测/地址/代理均使用该令牌）；留空则按「端口占用 → 自动换端口多实例」处理。
    */
   externalToken?: string;
+  /**
+   * 是否记住并自动重试「最后一次启动令牌」（对应设置 dsh.rememberLaunchToken）。
+   * 缺省（undefined）视为启用；显式 false 时不写、不读，并清除该 host:port 的既有记录。
+   */
+  rememberLaunchToken?: boolean;
 }
 
 /**
@@ -125,6 +130,11 @@ export interface ManagerDeps {
   /** 会话 Cookie 持久化存取（复用外来实例；缺省为不持久化） */
   cookieStore?: SessionCookieStore;
   /**
+   * 「最后一次启动令牌」持久化存取（宿主被回收重启后的自动重连凭据；缺省不注入 →
+   * 不记录、不自动重试，行为与旧版一致）。
+   */
+  lastTokenStore?: LastTokenStore;
+  /**
    * 自启子进程 pid 的跨窗口记录存取（缺省不记录：复用窗口的「强制停止共享服务」随之不可用，
    * 点 Stop Service 维持旧行为——仅脱钩并提示）。
    */
@@ -196,6 +206,28 @@ export interface ManagerDeps {
 export interface SessionCookieStore {
   load(host: string, port: number): string | null | Promise<string | null>;
   save(host: string, port: number, cookie: string): void | Promise<void>;
+  clear(host: string, port: number): void | Promise<void>;
+}
+
+/**
+ * 「最后一次启动 dsh web 成功时的 launch token」持久化存取（按 host:port 分键）。
+ * 扩展里接 context.globalState（用户级、跨窗口共享，键形如 `dsh.lastLaunchToken@host:port`，
+ * 与 `dsh.proxyCookie@host:port` 同构）；单测注入内存实现。
+ *
+ * 背景：dsh 的 launch token 每进程随机生成且**不落盘**，只打印在 stdout 启动行；扩展宿主
+ * 被内存回收重启后 ServiceManager 全新构造（authToken/sessionCookie/proxy 全空），而 detached
+ * 自启子进程仍在原端口存活、其 token 仍进程级有效 —— 缺的只是「把它记下来」。
+ *
+ * 安全边界（实现必须遵守）：
+ * - 敏感度 ≤ 已持久化的会话 Cookie（token 进程级失效、host 强制回环），故与 Cookie 同级存放；
+ * - 日志**绝不打印令牌值**（沿用现有惯例：cookie 只打印名 `cookie.split('=')[0]`）；
+ * - **绝不写回 `dsh.externalToken` 设置**（不调用 onPersistExternalToken）——陈旧 token 进用户
+ *   设置会复现 v0.3.30「误判 foreign → 静默换端口」的线上事故；
+ * - 未注入（旧装配/开关关闭）→ 不记不试，行为与旧版逐字节一致。
+ */
+export interface LastTokenStore {
+  load(host: string, port: number): string | null | Promise<string | null>;
+  save(host: string, port: number, token: string): void | Promise<void>;
   clear(host: string, port: number): void | Promise<void>;
 }
 
@@ -392,6 +424,12 @@ export class ServiceManager {
   private conflictAbandoned: { host: string; port: number } | null = null;
   /** 短路守卫日志去重：已为当前 conflictAbandoned 打过日志后置位，避免 ensureRunning 反复命中时刷屏 */
   private conflictAbandonLogged = false;
+  /** 本次会话已自动尝试过的 lastToken 值（防「存储清除失败 → 同 token 反复自动重试」死循环） */
+  private lastTokenTried = new Set<string>();
+  /** 本进程上次写入 lastToken 的值（幂等镜像：相同值不重复写盘，避免 stdout 捕获 + 就绪两处各写一次） */
+  private lastTokenSaved: string | null = null;
+  /** rememberLaunchToken=false 时是否已执行过一次 clear（避免每次进入阶梯都重复清除） */
+  private lastTokenCleanupDone = false;
   /**
    * 共享使用迹象（F5 守卫）：本会话 registerSelf 成功过、或 pruneDeadUsers 快照曾见过
    * 其他存活使用者。置位后 exit 钩子在 skipExitKill=false 时也跳过兜底杀——退出清理
@@ -528,6 +566,7 @@ export class ServiceManager {
     this.stopRequested = false; // 新一轮启动流程重置停止标志
     this.conflictAbandoned = null; // 用户显式操作：清除放弃记忆，允许重新探测
     this.conflictAbandonLogged = false;
+    this.lastTokenTried.clear(); // 重启允许重新尝试令牌
     this.op = (async () => {
       await this.stopOwned();
       return this.doStart();
@@ -541,6 +580,7 @@ export class ServiceManager {
   clearConflictAbandoned(): void {
     this.conflictAbandoned = null;
     this.conflictAbandonLogged = false;
+    this.lastTokenTried.clear(); // 清除放弃记忆时允许重新尝试令牌
   }
 
   /**
@@ -951,7 +991,10 @@ export class ServiceManager {
       if (probe === 'dsh') {
         // 已有服务在跑：直接复用（外部实例需配置 externalToken 才能通过探测；自启实例走等待循环）
         if (this.stopRequested) return this.getSnapshot(); // 探测期间被叫停，不覆盖用户的停止意图
-        this.authToken = this.opts.externalToken ?? null; // 复用外部实例：其令牌来自配置
+        // 保留已验证的内存令牌：宿主重启后 lastToken 阶梯连上时 authToken 已赋值，
+        // 此处若用 externalToken 覆盖成 null 会导致 ensureProxy 无凭据跳过 → 401 白屏；
+        // externalToken 场景不变（未配置时仍回退 null）
+        this.authToken = this.authToken ?? this.opts.externalToken ?? null;
         this.sessionCookie = null; // 令牌复用：会话走令牌交换，不再使用旧 Cookie
         await this.ensureProxy(); // 外部实例同样需要面板嵌入代理（webview 无 Cookie）
         await this.enterReady(false); // 复用就绪：登记本窗口为使用者（含健康探测启动）
@@ -965,6 +1008,9 @@ export class ServiceManager {
         this.deps.log(`[process] ${this.opts.host}:${this.opts.port} 疑似其他终端/窗口启动的 dsh web（未认证 401），尝试以持久化会话 Cookie 复用`);
         if (await this.tryReuseWithCookie()) return this.getSnapshot();
         if (this.stopRequested) return this.getSnapshot(); // Cookie 探测期间被叫停
+        // Cookie 复用落空 → 尝试以最后一次启动令牌自动重连（阶梯第二步）
+        if (await this.tryReuseWithLastToken()) return this.getSnapshot();
+        if (this.stopRequested) return this.getSnapshot(); // 令牌探测期间被叫停
         // Cookie 复用落空 → 强制决策（仅 autoStart=true 弹窗；false 保持 err.portOccupied 语义）。
         // 未注入决策回调时维持旧行为：直接走下方「自动换端口」回退。
         if (this.opts.autoStart) {
@@ -1111,6 +1157,9 @@ export class ServiceManager {
       if (token !== null && token !== this.authToken) {
         this.authToken = token;
         this.deps.log('[process] 已捕获 dsh web 访问令牌（新版 dsh 动态生成）');
+        // 启动行已打印即已绑定端口，先行落盘可覆盖「捕获后、就绪前宿主又被回收」的窗口；
+        // 就绪路径的幂等写为主写入点（两处互不冲突，同值时 save 跳过）
+        void this.rememberLastToken(token);
         if (this.proxy && this.proxyKey === `${token}@${this.opts.host}:${this.opts.port}`) {
           void this.proxy.setToken?.(token).catch((err) =>
             this.deps.log(`[proxy] 令牌刷新失败: ${String(err)}`),
@@ -1219,6 +1268,7 @@ export class ServiceManager {
         // 就绪前先确保面板嵌入代理就绪（新版 dsh 需代理注入会话 Cookie；失败则回退直连并记日志）
         await this.ensureProxy();
         // 进入就绪并发布跨窗口 owner pid（供复用窗口识别归属/强停）+ 登记本窗口为使用者
+        if (this.authToken) await this.rememberLastToken(this.authToken);
         await this.enterReady(true, child.pid);
         return this.getSnapshot();
       }
@@ -1263,9 +1313,16 @@ export class ServiceManager {
     );
     this.deps.log(`[process] 以持久化会话 Cookie 探测 ${this.opts.host}:${this.opts.port} → ${result}`);
     if (result !== 'dsh') {
-      // Cookie 陈旧（401）或实例已失联：视为失效并清除存储，继续后续决策/回退
-      this.deps.log('[process] 持久化会话 Cookie 已失效（探测未命中），清除后继续');
-      await this.forgetSessionCookie();
+      if (result === 'dsh-unauthenticated') {
+        // Cookie 陈旧（401 认证失败）：实例明确拒绝此凭据，清除后继续后续决策/回退
+        this.deps.log('[process] 持久化会话 Cookie 已失效（dsh 明确拒绝），清除后继续');
+        await this.forgetSessionCookie();
+      } else {
+        // 'down'（超时/网络错误）或 'foreign'（非 dsh 占端口）：
+        // 瞬时失联不销毁持久化凭据——宿主被回收重启的瞬间首探极易超时，
+        // 此时 Cookie 本身大概率仍有效，误删会导致后续重连只能弹窗。
+        this.deps.log(`[process] 以 Cookie 探测未确认失效（${result}），保留凭据待下次验证`);
+      }
       return false;
     }
     this.deps.log(`[process] 以持久化会话 Cookie 复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
@@ -1287,6 +1344,8 @@ export class ServiceManager {
     const delayMs = this.deps.cookieGraceDelayMs ?? COOKIE_REUSE_GRACE_DELAY_MS;
     for (let attempt = 1; attempt <= COOKIE_REUSE_GRACE_ATTEMPTS; attempt++) {
       if (await this.tryReuseWithCookie()) return true;
+      // Cookie 落空 → 以最后一次启动令牌自动重试（阶梯第二步；宽限场景同样适用）
+      if (await this.tryReuseWithLastToken()) return true;
       if (this.stopRequested) return false; // 宽限等待期间被叫停：不再重试
       if (attempt < COOKIE_REUSE_GRACE_ATTEMPTS && delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
@@ -1332,6 +1391,7 @@ export class ServiceManager {
           this.sessionCookie = null; // 令牌复用：会话走令牌交换
           await this.ensureProxy();
           await this.enterReady(false); // 复用就绪：登记本窗口为使用者
+          await this.rememberLastToken(decision.token);
           this.deps.log(`[process] 以用户提供的令牌复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
           // 持久化 dsh.externalToken（尽力而为：失败仅记日志，不影响本次会话）
           try {
@@ -1381,6 +1441,104 @@ export class ServiceManager {
     } catch (err) {
       this.deps.log(`[proxy] 清除持久化会话 Cookie 失败: ${String(err)}`);
     }
+  }
+
+  /** rememberLaunchToken 开关是否启用（缺省 true；显式 false 关闭） */
+  private lastTokenEnabled(): boolean {
+    return this.opts.rememberLaunchToken !== false;
+  }
+
+  /**
+   * 持久化「最后一次启动令牌」（尽力而为：失败仅记日志，不影响启动流程）。
+   * 幂等：同值不重复写盘（lastTokenSaved 镜像）。
+   * 安全：绝不调用 onPersistExternalToken（不写回用户设置）。
+   */
+  private async rememberLastToken(token: string): Promise<void> {
+    if (!this.lastTokenEnabled()) return;
+    if (this.lastTokenSaved === token) return;
+    const store = this.deps.lastTokenStore;
+    if (!store) return;
+    try {
+      await store.save(this.opts.host, this.opts.port, token);
+      this.lastTokenSaved = token;
+      this.deps.log(`[process] 已记住最后一次启动令牌（${this.opts.host}:${this.opts.port}）`);
+    } catch (err) {
+      this.deps.log(`[process] 记住最后一次启动令牌失败: ${String(err)}`);
+    }
+  }
+
+  /**
+   * 清除持久化的最后一次启动令牌（探测证明失效时调用；D7：仅阶梯探测失败清）。
+   * 尽力而为：失败仅记日志，不影响后续流程。
+   */
+  private async forgetLastToken(): Promise<void> {
+    const store = this.deps.lastTokenStore;
+    if (!store) return;
+    try {
+      await store.clear(this.opts.host, this.opts.port);
+      this.deps.log(`[process] 已清除最后一次启动令牌（${this.opts.host}:${this.opts.port}）`);
+    } catch (err) {
+      this.deps.log(`[process] 清除最后一次启动令牌失败: ${String(err)}`);
+    }
+  }
+
+  /**
+   * 以持久化的 lastLaunchToken 自动重试连接（阶梯第二步：cookie 落空后）。
+   * 命中 → enterReady(false) + ensureProxy()（重新持久化 cookie），返回 true。
+   * 未命中 / 失效 → 加入 lastTokenTried（防循环）；仅 dsh-unauthenticated 时 forgetLastToken()，
+   *
+   * 防死循环两层：
+   * 1) 探测失败即 forgetLastToken()（存储级：下次不再读到同一值）；
+   * 2) lastTokenTried 会话级 Set（防「存储清除失败 → 同 token 反复自动重试」）。
+   */
+  private async tryReuseWithLastToken(): Promise<boolean> {
+    const store = this.deps.lastTokenStore;
+    if (!store) return false;
+    // 若配置关闭，先执行一次性清除（避免旧值残留），之后不再进入
+    if (!this.lastTokenEnabled()) {
+      if (!this.lastTokenCleanupDone) {
+        await this.forgetLastToken();
+        this.lastTokenCleanupDone = true; // 清除成功后才置位，失败则下轮重试
+      }
+      return false;
+    }
+    let token: string | null = null;
+    try {
+      token = await store.load(this.opts.host, this.opts.port);
+    } catch (err) {
+      this.deps.log(`[process] 读取最后一次启动令牌失败: ${String(err)}`);
+      return false;
+    }
+    if (!token || this.lastTokenTried.has(token)) {
+      if (token) this.deps.log(`[process] 最后一次启动令牌已在本会话尝试过，跳过`);
+      else this.deps.log(`[process] 无最后一次启动令牌（${this.opts.host}:${this.opts.port}），令牌自动重试不可用`);
+      return false;
+    }
+    this.deps.log(`[process] 读取最后一次启动令牌（${this.opts.host}:${this.opts.port}），尝试自动重连`);
+    const result = await this.deps.probeService(
+      this.opts.host, this.opts.port, this.opts.timeoutMs, token,
+    );
+    this.deps.log(`[process] 以最后一次启动令牌探测 ${this.opts.host}:${this.opts.port} → ${result}`);
+    if (result !== 'dsh') {
+      this.lastTokenTried.add(token);
+      if (result === 'dsh-unauthenticated') {
+        // dsh 明确拒绝此令牌（401 认证失败），凭据已失效，清除后继续
+        this.deps.log('[process] 最后一次启动令牌已失效（dsh 明确拒绝），清除后继续');
+        await this.forgetLastToken();
+      } else {
+        // 'down'（超时/网络错误）或 'foreign'（非 dsh 占端口）：
+        // 瞬时失联不销毁持久化凭据——宿主被回收重启的瞬间首探极易超时，
+        // 此时令牌本身大概率仍有效，误删会导致后续重连只能弹窗。
+        this.deps.log(`[process] 以令牌探测未确认失效（${result}），保留凭据待下次验证`);
+      }
+      return false;
+    }
+    this.deps.log(`[process] 以最后一次启动令牌复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
+    this.authToken = token;
+    this.sessionCookie = null;
+    await this.ensureProxy();
+    await this.enterReady(false);
+    return true;
   }
 
   // —— 跨窗口 owner 记录（共享服务归属）：owner 窗口在自启子进程就绪时写 pid，
@@ -1562,11 +1720,17 @@ export class ServiceManager {
           this.clearHealthWatch(); // 已回 idle，定时器自清理，不空转
           void this.stopProxy(); // 服务失联：代理一并销毁
           void this.unregisterSelf(); // 服务失联：本窗口停止使用，注销使用者登记
-          // 复用外来实例（Cookie 会话）失效：同步清除持久化 Cookie，
-          // 避免下次启动再拿失效凭据探测（持久化凭据只在验证有效时保留）
+          // 复用外来实例（Cookie 会话）失效：
+          // 仅 dsh-unauthenticated（401 明确拒绝）时清除持久化 Cookie；
+          // 'down'（超时/网络错误）或 'foreign' 属于瞬时失联，Cookie 大概率仍有效，
+          // 误删会导致宿主被回收重启后重连只能弹窗（凭据已不可逆地丢失）
           if (!this.child && this.sessionCookie !== null) {
-            this.sessionCookie = null;
-            void this.forgetSessionCookie();
+            if (result === 'dsh-unauthenticated') {
+              this.sessionCookie = null;
+              void this.forgetSessionCookie();
+            } else {
+              this.deps.log(`[health] Cookie 复用失联但探测结果为 ${result}（瞬时失联），保留持久化凭据`);
+            }
           }
           this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
         }

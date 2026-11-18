@@ -136,6 +136,7 @@ npm run package        # 产出 dsh-vscode.vsix，再按方式二安装
 | `dsh.port` | `3080` | 期望端口（探测与启动共用） |
 | `dsh.host` | `127.0.0.1` | 服务地址（仅允许回环地址） |
 | `dsh.autoStart` | `true` | 服务未运行时自动启动 |
+| `dsh.rememberLaunchToken` | `true` | 持久化最后一次成功启动令牌，宿主重启后自动重连（防止 401 坏页） |
 | `dsh.stopOnExit` | `true` | 关闭最后一个窗口时停止插件自启的服务 |
 | `dsh.extraArgs` | `[]` | 启动 `dsh web` 时附加的参数 |
 | `dsh.executablePath` | `""` | dsh 可执行文件绝对路径（Windows 为 dsh.cmd）；留空则从 PATH 查找 |

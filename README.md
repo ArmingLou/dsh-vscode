@@ -136,6 +136,7 @@ The bridge only works inside the panel. If it is inactive (e.g. you open the DSH
 | `dsh.port` | `3080` | Desired port (used for both detection and startup) |
 | `dsh.host` | `127.0.0.1` | Service address (loopback only) |
 | `dsh.autoStart` | `true` | Auto-start the service when it is not running |
+| `dsh.rememberLaunchToken` | `true` | Persist the last successful launch token across host restarts for automatic reconnection |
 | `dsh.stopOnExit` | `true` | Stop the extension-started service when the last window closes |
 | `dsh.extraArgs` | `[]` | Extra arguments appended when starting `dsh web` |
 | `dsh.executablePath` | `""` | Absolute path to the `dsh` executable (`dsh.cmd` on Windows); empty = look up on PATH |

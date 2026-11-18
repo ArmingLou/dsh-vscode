@@ -21,3 +21,5 @@ CONTRIBUTING.md
 .agent/**
 # 图片降级临时缓存（工作区根目录残留，绝不进安装包）
 dsh-imgcache-*
+# 本地策划文档（架构方案/实现计划，不随扩展分发）
+agents-doc/**

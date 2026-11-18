@@ -63,6 +63,8 @@ interface Harness {
   proxyCreations: { target: { host: string; port: number }; token: string; initialCookie?: string }[]; // 每次创建的 target/token/cookie
   cookieJar: Map<string, string>; // 内存会话 Cookie 存储（键 host:port；模拟 globalState）
   persistTokenCalls: string[];    // onPersistExternalToken 收到的令牌记录（'token' 决策验证有效后）
+  tokenJar: Map<string, string>; // 内存最后一次启动令牌存储（键 host:port；模拟 globalState 的 dsh.lastLaunchToken@…）
+  lastTokenLoads: number;        // lastTokenStore.load() 调用次数（断言开关关闭时不读取）
   ownerJar: Map<string, number>;  // 内存跨窗口 owner pid 记录（键 host:port；模拟 globalState 的 dsh.ownerPid@…）
   externalKillCalls: number[];    // 强停记录：每次 externalProcess.stop(pid) 收到的 pid
   externalAlive: Map<number, boolean>; // externalProcess.isAlive 的存活覆写（缺省 true=存活）
@@ -85,6 +87,8 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
     proxyCreations: [],
     cookieJar: new Map(),
     persistTokenCalls: [],
+    tokenJar: new Map(),
+    lastTokenLoads: 0,
     ownerJar: new Map(),
     externalKillCalls: [],
     externalAlive: new Map(),
@@ -143,6 +147,12 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
         load: (host, port) => h.cookieJar.get(`${host}:${port}`) ?? null,
         save: (host, port, cookie) => { h.cookieJar.set(`${host}:${port}`, cookie); },
         clear: (host, port) => { h.cookieJar.delete(`${host}:${port}`); },
+      },
+      // 内存最后一次启动令牌存储（模拟 globalState 的 dsh.lastLaunchToken@host:port）
+      lastTokenStore: {
+        load: (host, port) => { h.lastTokenLoads += 1; return h.tokenJar.get(`${host}:${port}`) ?? null; },
+        save: (host, port, token) => { h.tokenJar.set(`${host}:${port}`, token); },
+        clear: (host, port) => { h.tokenJar.delete(`${host}:${port}`); },
       },
       // 内存跨窗口 owner pid 记录（模拟 globalState 的 dsh.ownerPid@host:port）
       ownerStore: {
@@ -2249,5 +2259,241 @@ test('复用窗口 Stop 路径不变：走 askStopReused（不是 askStopOwned�
   assert.equal(ownedAsk.length, 0, '复用路径不得触碰 owner 决策回调');
   assert.deepEqual(h.externalKillCalls, [9999]);
   assert.equal(h.ownerJar.has('127.0.0.1:3080'), false);
+  h.manager.dispose();
+});
+
+// —— lastLaunchToken 持久化 + 统一自动重连阶梯 ——
+
+test('宿主重启模拟：新 manager、无内存态、cookie 缺失、lastToken 存在 → 自动连上，不弹窗，不写 externalToken', async () => {
+  const h = makeHarness();
+  // 预置：持久化存储里有 lastToken，无 cookie
+  h.tokenJar.set('127.0.0.1:3080', 'saved-token-abc');
+  // 探测序列：无 cookie 探测 → dsh-unauthenticated；带 token 探测 → dsh
+  h.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready', '自动连上');
+  assert.equal(s.owned, false, 'owned=false（宿主重启后 child=null）');
+  assert.equal(h.persistTokenCalls.length, 0, '不写 externalToken');
+  // 不弹窗（askPortConflict 未注入 → 不会弹窗；且走完阶梯已就绪）
+  assert.equal(h.spawnCount, 0, '不启动新子进程');
+  h.manager.dispose();
+});
+
+test('cookie 直连失败 + lastToken 无效 → 先 cookie、再 token 两次尝试后弹窗一次；弹窗 retry 后再次走完整阶梯', async () => {
+  const askCalls: Array<{ tokenAttemptFailed: boolean }> = [];
+  const h = makeHarness(undefined, {
+    askPortConflict: async (info) => {
+      askCalls.push({ tokenAttemptFailed: info.tokenAttemptFailed });
+      if (askCalls.length === 1) return { kind: 'retry' as const };
+      return { kind: 'cancel' as const };
+    },
+  });
+  h.tokenJar.set('127.0.0.1:3080', 'bad-old-token');
+  // 第一次探测：无 cookie → dsh-unauthenticated
+  // cookie 复用 → 无 cookie → 跳过
+  // lastToken 复用 → 探测失败 → forgetLastToken
+  // 弹窗（第 1 次）→ retry → 重新探测
+  // 第二次探测：dsh-unauthenticated（cookie 仍空、lastToken 已清或 lastTokenTried 已记录）
+  // → 弹窗（第 2 次）→ cancel → abandoned
+  h.probeQueue = ['dsh-unauthenticated', 'dsh-unauthenticated', 'dsh-unauthenticated',
+    'dsh-unauthenticated', 'dsh-unauthenticated'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'idle', '取消后 idle');
+  // 只弹了 2 次窗（第一次 retry，第二次 cancel），不会无限循环
+  assert.equal(askCalls.length, 2, '弹窗 2 次（retry + cancel），无死循环');
+  assert.equal(askCalls[0].tokenAttemptFailed, false, '首次弹窗 tokenAttemptFailed 应为 false（阶梯已尝试但非用户输入令牌失败）');
+  // lastToken 被清除（探测失败后 forgetLastToken）
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, 'lastToken 已清除');
+  h.manager.dispose();
+});
+
+test('用户在弹窗输入 token 成功 → lastToken 被保存', async () => {
+  const h = makeHarness(undefined, {
+    askPortConflict: async () => ({ kind: 'token' as const, token: 'user-input-token' }),
+  });
+  // 探测序列：首次无 cookie → dsh-unauthenticated；用户输入 token 后 → dsh
+  h.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready', '以用户 token 连上');
+  assert.equal(s.owned, false, '复用 → owned=false');
+  // lastToken 应被保存
+  assert.equal(h.tokenJar.get('127.0.0.1:3080'), 'user-input-token', '用户输入 token 成功后 lastToken 被保存');
+  h.manager.dispose();
+});
+
+test('lastToken 复用成功后 restart() → 保留令牌不丢（防 401 坏页回归）', async () => {
+  const h = makeHarness();
+  h.tokenJar.set('127.0.0.1:3080', 'saved-restart-token');
+  // 首次连上：首探 dsh-unauthenticated → lastToken 命中 → dsh
+  h.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'ready', '首次连上');
+  assert.equal(s1.owned, false);
+  assert.ok(s1.url!.includes('?token='), '首次 URL 含 token 参数');
+  assert.notEqual(s1.embedUrl, null, '首次 embedUrl 非空');
+  // restart：stopOwned 因 child=null 早退不清 authToken；doStart 首探带 authToken → 'dsh'
+  h.probeQueue = ['dsh'];
+  const s2 = await h.manager.restart();
+  assert.equal(s2.state, 'ready', 'restart 后仍 ready');
+  assert.equal(s2.owned, false, 'restart 后 owned=false');
+  assert.ok(s2.url!.includes('?token='), 'restart 后 URL 含 token 参数');
+  assert.notEqual(s2.embedUrl, null, 'restart 后 embedUrl 非空');
+  h.manager.dispose();
+});
+
+test('lastToken 复用成功后 stop()+ensureRunning() → 重连不丢令牌（防 401 坏页回归）', async () => {
+  const h = makeHarness();
+  h.tokenJar.set('127.0.0.1:3080', 'saved-ensure-token');
+  // 首次连上：首探 dsh-unauthenticated → lastToken 命中 → dsh
+  h.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'ready', '首次连上');
+  // stop() → detachReused → idle
+  await h.manager.stop();
+  // 重新 ensureRunning：首探带 authToken → 'dsh'
+  h.probeQueue = ['dsh'];
+  const s2 = await h.manager.ensureRunning();
+  assert.equal(s2.state, 'ready', '重连后仍 ready');
+  assert.equal(s2.owned, false, '重连后 owned=false');
+  assert.ok(s2.url!.includes('?token='), '重连后 URL 含 token 参数');
+  assert.notEqual(s2.embedUrl, null, '重连后 embedUrl 非空');
+  h.manager.dispose();
+});
+
+test('弹窗取消 → conflictAbandoned 置位，不再自动探测', async () => {
+  const h = makeHarness(undefined, {
+    askPortConflict: async () => ({ kind: 'cancel' as const }),
+  });
+  h.probeQueue = ['dsh-unauthenticated'];
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'idle', '取消后 idle');
+  // 再次调用 ensureRunning → 短路守卫
+  const probeCountBefore = h.probeCount;
+  const s2 = await h.manager.ensureRunning();
+  assert.equal(s2.state, 'idle', '短路后仍 idle');
+  assert.equal(h.probeCount, probeCountBefore, '不再探测（短路守卫生效）');
+  h.manager.dispose();
+});
+
+test('宿主重启后 lastToken 阶梯连上（dsh-unauthenticated 分支直接命中，非崩溃自愈）', async () => {
+  const h = makeHarness();
+  h.tokenJar.set('127.0.0.1:3080', 'grace-token');
+  // 宿主重启后场景：首探 dsh-unauthenticated → cookie 空 → lastToken 命中 → dsh
+  h.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready', 'lastToken 阶梯连上');
+  assert.equal(s.owned, false, '复用 → owned=false');
+  h.manager.dispose();
+});
+
+test('崩溃自愈宽限循环：cookie 落空后以 lastToken 连上（真实 spawn+emitExit）', async () => {
+  let crashed = false;
+  const h = makeHarness(undefined, {
+    cookieGraceDelayMs: 1, // 单测缩短宽限间隔
+    cookieStore: {
+      // cookie 始终缺失：迫使宽限循环走 lastToken 路径
+      load: async () => null,
+      save: async () => {},
+      clear: async () => {},
+    },
+    probeService: async (_host, port, _timeout, token?, _cookie?) => {
+      if (port === 3080) {
+        if (token === 'grace-token') return 'dsh';
+        return crashed ? 'dsh-unauthenticated' : 'down';
+      }
+      return 'down';
+    },
+  });
+  h.tokenJar.set('127.0.0.1:3080', 'grace-token');
+  const p = h.manager.ensureRunning();
+  await new Promise((r) => setTimeout(r, 1));
+  crashed = true;
+  h.child?.emitExit(1);
+  const s = await p;
+  assert.equal(s.state, 'ready', '崩溃自愈后以 lastToken 连上');
+  assert.equal(s.owned, false, '复用 → owned=false');
+  assert.equal(h.manager.getTarget().port, 3080, '宽限命中后不应换端口');
+  assert.equal(h.spawnCount, 1, '只 spawn 一次');
+  h.manager.dispose();
+});
+
+test('开关 rememberLaunchToken=false 时不读取/使用 lastToken（并清一次存储）', async () => {
+  const h = makeHarness({ rememberLaunchToken: false });
+  // 预置旧存储值
+  h.tokenJar.set('127.0.0.1:3080', 'old-should-be-cleared');
+  // 探测：dsh-unauthenticated → 无 cookie → 开关关闭 → 一次性清除 → 不使用 lastToken
+  // 无 askPortConflict → 直接 fallback → 找不到空闲端口 → failed
+  h.probeQueue = ['dsh-unauthenticated', 'foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed', '不使用 lastToken → 连不上');
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, '开关关闭时应清除已存储的令牌');
+  assert.equal(h.lastTokenLoads, 0, '开关关闭时不读取 lastToken 存储');
+  h.manager.dispose();
+});
+
+// —— cookie 探测结果区分：瞬时失联保留凭据，明确拒绝才清除 ——
+
+test('cookie 探测返回 down（超时/网络错误）→ 存储中的 cookie 保留不删除', async () => {
+  const h = makeHarness();
+  h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-maybe-valid=1');
+  // 首探 dsh-unauthenticated → 进入 Cookie 复用路径 → cookie 探测 down（瞬时超时，保留凭据）
+  // → 无 lastToken → 弹窗回退 → foreign → failed
+  h.probeQueue = ['dsh-unauthenticated', 'down', 'foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed', 'down 探测最终失败');
+  assert.equal(h.cookieJar.has('127.0.0.1:3080'), true, '瞬时失联不应删除持久化 cookie');
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'dsh-auth-maybe-valid=1', 'cookie 值不变');
+  h.manager.dispose();
+});
+
+test('cookie 探测返回 dsh-unauthenticated → cookie 被清除', async () => {
+  const h = makeHarness();
+  h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-stale=1');
+  // 首探 dsh-unauthenticated → cookie 探测也 dsh-unauthenticated → 清除 cookie
+  h.probeQueue = ['dsh-unauthenticated', 'dsh-unauthenticated', 'foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed', 'dsh-unauthenticated 探测最终失败');
+  assert.equal(h.cookieJar.has('127.0.0.1:3080'), false, 'dsh 明确拒绝应删除持久化 cookie');
+  h.manager.dispose();
+});
+
+test('cookie 超时保留 + lastToken 命中（组合场景：瞬时失联不误删，lastToken 阶梯兜底）', async () => {
+  const h = makeHarness();
+  h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-maybe-valid=1');
+  h.tokenJar.set('127.0.0.1:3080', 'saved-token');
+  // 首探 dsh-unauthenticated → cookie 探测 down（瞬时超时，不删 cookie）
+  // → lastToken 带令牌探测 → dsh → 连上
+  h.probeQueue = ['dsh-unauthenticated', 'down', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready', 'lastToken 阶梯兜底连上');
+  assert.equal(s.owned, false, 'lastToken 复用 → owned=false');
+  assert.equal(h.cookieJar.has('127.0.0.1:3080'), true, 'cookie 探测 down 时保留凭据');
+  h.manager.dispose();
+});
+
+// —— lastToken 探测结果区分：瞬时失联保留凭据，明确拒绝才清除 ——
+
+test('lastToken 探测返回 down（超时/网络错误）→ 存储中的令牌保留不删除', async () => {
+  const h = makeHarness();
+  h.tokenJar.set('127.0.0.1:3080', 'maybe-valid-token');
+  // 首探 dsh-unauthenticated → cookie 空 → lastToken 探测 down → 保留令牌
+  // → 弹窗回退 → foreign → failed
+  h.probeQueue = ['dsh-unauthenticated', 'down', 'foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed', 'down 探测最终失败');
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), true, '瞬时失联不应删除持久化令牌');
+  assert.equal(h.tokenJar.get('127.0.0.1:3080'), 'maybe-valid-token', '令牌值不变');
+  h.manager.dispose();
+});
+
+test('lastToken 探测返回 dsh-unauthenticated → 令牌被清除', async () => {
+  const h = makeHarness();
+  h.tokenJar.set('127.0.0.1:3080', 'stale-token');
+  // 首探 dsh-unauthenticated → cookie 空 → lastToken 探测 dsh-unauthenticated → 清除令牌
+  // → 弹窗回退 → foreign → failed
+  h.probeQueue = ['dsh-unauthenticated', 'dsh-unauthenticated', 'foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed', 'dsh-unauthenticated 探测最终失败');
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, 'dsh 明确拒绝应删除持久化令牌');
   h.manager.dispose();
 });

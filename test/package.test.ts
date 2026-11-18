@@ -92,6 +92,19 @@ test('v0.3.0 设置项：remote.enabled 默认 false、image.fallback 默认 tru
   assert.equal(props['dsh.openInBrowser'].default, false);
 });
 
+test('rememberLaunchToken 设置项：默认 true，类型 boolean，nls 键存在', () => {
+  const p = pkg();
+  const props = p.contributes.configuration.properties;
+  assert.ok(props['dsh.rememberLaunchToken'], '存在 dsh.rememberLaunchToken 设置');
+  assert.equal(props['dsh.rememberLaunchToken'].type, 'boolean');
+  assert.equal(props['dsh.rememberLaunchToken'].default, true);
+  // nls 键存在检查
+  const nls = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.nls.json'), 'utf8'));
+  assert.ok(nls['dsh.config.rememberLaunchToken'], 'package.nls.json 存在 dsh.config.rememberLaunchToken');
+  const nlsZh = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.nls.zh-cn.json'), 'utf8'));
+  assert.ok(nlsZh['dsh.config.rememberLaunchToken'], 'package.nls.zh-cn.json 存在 dsh.config.rememberLaunchToken');
+});
+
 test('v0.3.2 设置项：bridge.shortcuts 默认包含用户要求的组合键', () => {
   const p = pkg();
   const prop = p.contributes.configuration.properties['dsh.bridge.shortcuts'];
