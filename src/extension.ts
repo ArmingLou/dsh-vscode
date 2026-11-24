@@ -56,6 +56,13 @@ const BRIDGE_SILENCE_KEY = 'dsh.bridgeWarningSilenced';
 const HANDSHAKE_TIMEOUT_MS = 20000;
 /** 激活后评估桥接状态的延迟（毫秒）：给握手回执留出时间（不小于握手超时+重试余量） */
 const BRIDGE_EVAL_DELAY_MS = 22000;
+/**
+ * 桥接变更后自动重启 dsh 子进程的防抖延迟（毫秒）。
+ * 磁盘上的 cordis 注册/包已更新，但运行中的 dsh 只在**启动期**扫描 Loader 条目，
+ * 不重启就永远拿不到新的 BOOT 图（客户表现的「修好了但还是不生效」）。
+ * 300ms 让同一轮激活里的多次安装调用合并成一次重启，也避免与 manager 自身启动流程抢跑。
+ */
+const BRIDGE_RESTART_DEBOUNCE_MS = 300;
 
 /** DshConfig → ManagerOptions（探测 3s、轮询 0.5s，与规格一致） */
 function toManagerOptions(config: DshConfig): ManagerOptions {
@@ -221,6 +228,82 @@ export function activate(context: vscode.ExtensionContext): void {
   // 激活时安装桥接：bridge.enabled=false 时不安装、不注入握手脚本、不评估、不弹警告
   if (config.bridgeEnabled) {
     install = safeInstallBridge();
+    logInstallResult(install);
+  }
+
+  /**
+   * 桥接安装结果落日志。
+   * 排查第一步永远是「到底修的是哪个 profile」：DSH_HOME 可能是 ~/.dsh，也可能是
+   * ~/.dsh-v023 这类按版本分家的目录（本机实测就是后者）。这里把 home / profile /
+   * 注册动作 / 依赖动作 / 重装目标一次打全，避免依赖猜测。**不记录任何令牌/Cookie**。
+   */
+  function logInstallResult(result: BridgeInstallResult): void {
+    appendLog(
+      `[bridge] install: status=${result.status} source=${installOpts.bridgeSourceDir}` +
+      ` dshHome=${installOpts.dshHome} profile=${result.profileDir ?? '(none)'}` +
+      ` registration=${result.registration ?? '-'} dependency=${result.dependency ?? '-'}` +
+      (result.repairedTargets && result.repairedTargets.length > 0
+        ? ` repaired=${result.repairedTargets.join(',')}`
+        : '') +
+      (result.reason ? ` reason=${result.reason}` : ''),
+    );
+    for (const warning of result.warnings ?? []) appendLog(`[bridge] warn: ${warning}`);
+  }
+
+  // —— 桥接变更后的「一次性重启」预算与防抖 ——
+  // pending-restart 表示本次安装确实写了注册/包（运行中的进程仍用旧 BOOT 图），
+  // 只有重启子进程才能让 Loader 重新扫描。每会话最多 1 次，防止
+  // 「重启 → 握手失败 → 再重启」的循环；外部/共享实例（owned=false）不静默重启。
+  const BRIDGE_RESTART_MAX = 1;
+  let bridgeRestartCount = 0;
+  let bridgeRestartTimer: NodeJS.Timeout | undefined;
+  let bridgeRestartExhaustedLogged = false;
+
+  /**
+   * 计划一次「因桥接变更而重启 dsh 子进程」。
+   * @param reason 触发原因（写日志，便于回溯是激活期的写入还是握手超时）
+   * @returns 是否成功排期（调用方据此决定要不要再给一次握手窗口）
+   */
+  function scheduleBridgeRestart(reason: string): boolean {
+    if (!readConfig().config.bridgeEnabled) return false;
+    if (install === null || install.status !== 'pending-restart') return false;
+    if (bridgeRestartTimer !== undefined) return true; // 已有排期：合并为一次
+    if (bridgeRestartCount >= BRIDGE_RESTART_MAX) {
+      if (!bridgeRestartExhaustedLogged) {
+        bridgeRestartExhaustedLogged = true;
+        appendLog('[bridge] 已自动重启过 dsh 子进程（每会话至多一次，防循环），如仍无握手请手动执行“DSH: 重启服务”');
+      }
+      return false;
+    }
+    bridgeRestartTimer = setTimeout(() => {
+      bridgeRestartTimer = undefined;
+      void (async () => {
+        try {
+          const snapshot = manager?.getSnapshot();
+          if (!snapshot || snapshot.state !== 'ready') {
+            // 没有「旧 BOOT 图」在跑：下次启动自然带上新注册，无需重启
+            appendLog(`[bridge] ${reason}: 服务未就绪（${snapshot?.state ?? 'none'}），跳过自动重启`);
+            return;
+          }
+          if (!snapshot.owned) {
+            // 用户自己在终端/别的窗口起的实例：静默重启会掐断其它使用者，只提示
+            appendLog(`[bridge] ${reason}: 当前是外部/共享 dsh 实例（owned=false），不自动重启；请手动重启该实例后重开面板`);
+            return;
+          }
+          bridgeRestartCount += 1;
+          appendLog(`[bridge] ${reason}: 重启 dsh 子进程以加载新的桥接注册（本会话第 ${bridgeRestartCount} 次）`);
+          handshakeOk = undefined;
+          handshakeRetries = 0;
+          clearHandshakeTimer();
+          setBridgeTrouble(false);
+          await manager?.restart();
+          scheduleEvaluation(); // 重启后重新评估（留出握手回执时间）
+        } catch (err) {
+          appendLog(`[bridge] ${reason}: restart failed: ${String(err)}`);
+        }
+      })();
+    }, BRIDGE_RESTART_DEBOUNCE_MS);
+    return true;
   }
 
   /** 清除握手超时定时器（收到回执或重试时调用） */
@@ -246,6 +329,12 @@ export function activate(context: vscode.ExtensionContext): void {
       // 超时内无任何 bridgeAck → 先自动重载重试一次（冷启动首屏可能未完成，
       // 模块引导慢/中途 404 会导致页面白屏且握手必然超时），再判失败（degraded）
       if (handshakeOk === undefined) {
+        // 本次安装写入了注册/包变更（pending-restart）：单纯重载 iframe 不会重建 BOOT 图
+        // （Loader 只在 dsh 启动期扫描 entries），先触发一次子进程重启，再给一轮握手窗口。
+        if (scheduleBridgeRestart('handshake timeout')) {
+          startHandshakeTimeout();
+          return;
+        }
         if (handshakeRetries < 1) {
           handshakeRetries += 1;
           appendLog('[bridge] handshake timeout，重载面板重试一次（冷启动首屏可能未完成）');
@@ -333,6 +422,7 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!readConfig().config.bridgeEnabled) return; // 桥接被禁用：不重试
       // 重新安装（异常降级并记日志，不中断重试流程）
       install = safeInstallBridge();
+      logInstallResult(install);
       // 重置握手状态：重启后 iframe 重载会重新握手，onBridgeAck 会写入新结果
       handshakeOk = undefined;
       handshakeRetries = 0;
@@ -743,6 +833,9 @@ export function activate(context: vscode.ExtensionContext): void {
   manager.onChange((s) => {
     if (s.state === 'ready') {
       startHandshakeTimeout(); // 服务就绪：若面板已打开，启动握手超时
+      // 本次激活安装时写过注册/包（pending-restart）→ 服务刚就绪即重启一次，
+      // 让 dsh 用新注册重建 BOOT 图；已排期/已用尽预算时该调用为 no-op。
+      scheduleBridgeRestart('install changed');
     }
   });
 

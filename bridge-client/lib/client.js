@@ -543,13 +543,50 @@ window.__ModuleLoader__.load({
       el.dispatchEvent(new Event("input", { bubbles: true }));
     }
 
+    // 向 Lexical composer 派发粘贴事件（S3′：Lexical 正式粘贴通道）
+    // 优先找 [data-composer-input]（DSH 的 Lexical 输入节点），向其派发带 DataTransfer 的
+    // ClipboardEvent("paste")，让 Lexical 的 paste 处理器自行处理插入与格式化。
+    // 找不到 composer 时回退到 activeElement；派发失败时回退到 insertTextIntoFocused。
+    function dispatchPasteToComposer(text) {
+      var target = document.querySelector("[data-composer-input]");
+      if (!target) {
+        target = document.activeElement;
+        if (!target) {
+          console.warn("[dsh-vscode-bridge] paste: 无可派发目标（[data-composer-input] 和 activeElement 均为空）");
+          return false;
+        }
+        console.warn("[dsh-vscode-bridge] paste: [data-composer-input] 未找到，回退到 activeElement");
+      }
+      try {
+        var dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        var evt = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        var dispatched = target.dispatchEvent(evt);
+        if (!dispatched) {
+          console.warn("[dsh-vscode-bridge] paste: ClipboardEvent 被 preventDefault 取消，回退到 insertTextIntoFocused");
+          return false;
+        }
+        return true;
+      } catch (err) {
+        console.warn("[dsh-vscode-bridge] paste: ClipboardEvent 派发失败，回退到 insertTextIntoFocused: " + String((err && err.message) || err));
+        return false;
+      }
+    }
+
     // 把文本插入焦点可编辑元素（粘贴/剪切的兜底写入路径）
     function insertTextIntoFocused(el, text) {
       // contenteditable 用 execCommand 插入，自动处理光标/撤销栈
       if (isEditableElement(el) && el.isContentEditable) {
         try {
-          document.execCommand("insertText", false, text);
-          return true;
+          var ok = document.execCommand("insertText", false, text);
+          if (!ok) {
+            console.warn("[dsh-vscode-bridge] execCommand('insertText') returned false on contenteditable");
+          }
+          return ok;
         } catch {
           return false;
         }
@@ -618,6 +655,7 @@ window.__ModuleLoader__.load({
         case "copy": {
           // 优先 execCommand（立即且不移动选区）；失败则把选区文本经桥接写入系统剪贴板
           if (tryExecCommand("copy")) return;
+          console.warn("[dsh-vscode-bridge] execCommand('copy') failed, falling back to bridge clipboard");
           const text = readSelectionText();
           if (!text) return;
           try {
@@ -629,6 +667,7 @@ window.__ModuleLoader__.load({
         }
         case "cut": {
           if (tryExecCommand("cut")) return;
+          console.warn("[dsh-vscode-bridge] execCommand('cut') failed, falling back to bridge clipboard");
           const el = focusedEditable();
           if (!el) return;
           const text = readSelectionText();
@@ -649,12 +688,11 @@ window.__ModuleLoader__.load({
           break;
         }
         case "paste": {
-          // 优先 execCommand('paste')：成功后浏览器会自行派发 paste 事件，
-          // DSH 的输入控件（含富文本/代码编辑器）能按原生逻辑处理
-          if (tryExecCommand("paste")) return;
-          // 兜底：经桥接读取系统剪贴板，手动写入焦点可编辑元素
-          const el = focusedEditable();
-          if (!el) return;
+          // S3′：不再调用 document.execCommand("paste")（iframe 内无效），
+          // 也不直接用 insertTextIntoFocused 写 el.value（对 contenteditable 无效）。
+          // 改为经桥接读取剪贴板文本后，向 [data-composer-input] 派发
+          // ClipboardEvent("paste") + DataTransfer，让 Lexical 自行处理插入。
+          // 派发失败时回退到 insertTextIntoFocused（textarea/input 场景仍可用）。
           let text = null;
           try {
             text = await readViaBridge();
@@ -662,11 +700,28 @@ window.__ModuleLoader__.load({
             return;
           }
           if (typeof text !== "string" || text === "") return;
+          if (dispatchPasteToComposer(text)) return;
+          // 最终兜底：insertTextIntoFocused 对 textarea/input 仍有效
+          const el = focusedEditable();
+          if (!el) return;
           insertTextIntoFocused(el, text);
           break;
         }
         case "selectAll":
-          tryExecCommand("selectAll");
+          if (!tryExecCommand("selectAll")) {
+            // execCommand('selectAll') 失败时用 Selection API 兜底
+            try {
+              var sel = window.getSelection();
+              if (sel) {
+                var range = document.createRange();
+                range.selectNodeContents(document.activeElement || document.body);
+                sel.removeAllRanges();
+                sel.addRange(range);
+              }
+            } catch {
+              console.warn("[dsh-vscode-bridge] selectAll: Selection API 兜底也失败");
+            }
+          }
           break;
         case "undo":
         case "redo":
