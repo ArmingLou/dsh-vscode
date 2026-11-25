@@ -23,6 +23,13 @@ import {
   extractOpenPathRequest,
   isEditableElement,
   computeInsertedValue,
+  pasteTargetOf,
+  isTerminalCopyGesture,
+  choosePasteTarget,
+  resolveWindowOpenUrl,
+  createBridgedPopup,
+  isValueEditable,
+  isStaleBridgeVersion,
   buildReadTextMessage,
   buildReadTextAck,
   normalizeWorkspacePath,
@@ -109,6 +116,105 @@ test('isEditableElement 只认可接收文本编辑的元素', () => {
   assert.equal(isEditableElement(null), false);
   assert.equal(isEditableElement(undefined), false);
   assert.equal(isEditableElement('textarea'), false);
+});
+
+test('pasteTargetOf 判定编辑命令目标类型', () => {
+  // 桩：模拟 .closest('.xterm') 命中的元素
+  const xtermStub = { closest(sel) { return sel === '.xterm' ? {} : null; } };
+  const notXtermStub = { closest() { return null; } };
+  const editableStub = { tagName: 'TEXTAREA', closest() { return null; } };
+  const composerStub = { tagName: 'DIV', closest(sel) { return sel === '[data-composer-input]' ? {} : null; } };
+  const plainDiv = { tagName: 'DIV', closest() { return null; } };
+
+  // terminal：target 在 .xterm 内
+  assert.equal(pasteTargetOf(xtermStub, plainDiv), 'terminal');
+  // terminal：activeElement 在 .xterm 内
+  assert.equal(pasteTargetOf(notXtermStub, xtermStub), 'terminal');
+  // editable：activeElement 是可编辑元素
+  assert.equal(pasteTargetOf(notXtermStub, editableStub), 'editable');
+  // editable：activeElement 在 [data-composer-input] 内
+  assert.equal(pasteTargetOf(notXtermStub, composerStub), 'editable');
+  // page：都不命中
+  assert.equal(pasteTargetOf(notXtermStub, plainDiv), 'page');
+  // null/undefined 安全
+  assert.equal(pasteTargetOf(null, null), 'page');
+  assert.equal(pasteTargetOf(undefined, undefined), 'page');
+  // 无 closest 方法的桩对象
+  assert.equal(pasteTargetOf({}, editableStub), 'editable');
+  assert.equal(pasteTargetOf({}, plainDiv), 'page');
+});
+
+test('isTerminalCopyGesture 判定终端复制手势', () => {
+  // macOS：Cmd+C = 复制（metaKey && !ctrlKey）
+  assert.equal(isTerminalCopyGesture({ metaKey: true, ctrlKey: false, shiftKey: false }, 'darwin'), true);
+  assert.equal(isTerminalCopyGesture({ metaKey: true, ctrlKey: false, shiftKey: true }, 'darwin'), true);
+  // macOS：Ctrl+C = SIGINT（放行，不是复制手势）
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: false }, 'darwin'), false);
+  // macOS：Cmd+Ctrl+C 也不算（可能被映射为其它功能）
+  assert.equal(isTerminalCopyGesture({ metaKey: true, ctrlKey: true, shiftKey: false }, 'darwin'), false);
+  // Linux/Windows：Ctrl+Shift+C = 复制
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: true }, 'linux'), true);
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: true }, 'win32'), true);
+  // Linux/Windows：Ctrl+C = SIGINT（放行）
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: false }, 'linux'), false);
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: false }, 'win32'), false);
+  // null/undefined 安全
+  assert.equal(isTerminalCopyGesture(null, 'darwin'), false);
+  assert.equal(isTerminalCopyGesture(undefined, 'linux'), false);
+  // platform 为空串时 metaKey 仍判为复制（Electron 隐私设置可能导致 navigator.platform 为空）
+  assert.equal(isTerminalCopyGesture({ metaKey: true, ctrlKey: false, shiftKey: false }, ''), true);
+  assert.equal(isTerminalCopyGesture({ metaKey: true, ctrlKey: false, shiftKey: true }, ''), true);
+  // platform 为空串时 ctrlKey+shiftKey 也判为复制（空串 !== 'darwin'，同 Linux/Windows 逻辑）
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: true }, ''), true);
+  // platform='darwin' 时 ctrlKey+shiftKey 不判为复制（Mac 上 Ctrl+Shift+C 不是标准终端复制手势）
+  assert.equal(isTerminalCopyGesture({ metaKey: false, ctrlKey: true, shiftKey: true }, 'darwin'), false);
+});
+
+test('resolveWindowOpenUrl 归一化 window.open 的 url', () => {
+  // about:blank / 空串 / undefined → ''
+  assert.equal(resolveWindowOpenUrl('about:blank', 'https://x.com/'), '');
+  assert.equal(resolveWindowOpenUrl('', 'https://x.com/'), '');
+  assert.equal(resolveWindowOpenUrl(undefined, 'https://x.com/'), '');
+  assert.equal(resolveWindowOpenUrl(null, 'https://x.com/'), '');
+  // https 绝对 URL
+  assert.equal(resolveWindowOpenUrl('https://example.com/path', ''), 'https://example.com/path');
+  // 相对 URL 按 base 解析
+  assert.equal(resolveWindowOpenUrl('/foo?q=1', 'https://example.com/bar'), 'https://example.com/foo?q=1');
+  assert.equal(resolveWindowOpenUrl('sub/page', 'https://example.com/dir/'), 'https://example.com/dir/sub/page');
+  // javascript: 协议 → URL 解析成功但 href 返回完整值（调用方用 isAllowedExternalUrl 过滤）
+  assert.equal(resolveWindowOpenUrl('javascript:alert(1)', ''), 'javascript:alert(1)');
+  // file: 协议
+  assert.equal(resolveWindowOpenUrl('file:///etc/passwd', ''), 'file:///etc/passwd');
+  // 解析失败
+  assert.equal(resolveWindowOpenUrl(':::invalid', ''), '');
+});
+
+test('createBridgedPopup：最小 WindowProxy 替身', () => {
+  const opened = [];
+  const popup = createBridgedPopup((url) => { opened.push(url); });
+  // 初始 closed=false
+  assert.equal(popup.closed, false);
+  // opener 可写
+  assert.equal(popup.opener, null);
+  popup.opener = {} as object;
+  assert.deepEqual(popup.opener, {} as object);
+  // location.replace 触发 openExternal（白名单 URL）
+  popup.location.replace('https://example.com/auth');
+  assert.deepEqual(opened, ['https://example.com/auth']);
+  // location.href setter 触发
+  popup.location.href = 'https://example.com/callback';
+  assert.deepEqual(opened, ['https://example.com/auth', 'https://example.com/callback']);
+  // location.href = 'about:blank' 不触发
+  popup.location.href = 'about:blank';
+  assert.deepEqual(opened.length, 2, 'about:blank 不应触发 openExternal');
+  // close() 后 closed=true，location 操作不再触发
+  popup.close();
+  assert.equal(popup.closed, true);
+  popup.location.href = 'https://example.com/after-close';
+  assert.deepEqual(opened.length, 2, 'close 后不应再触发 openExternal');
+  // focus/postMessage 不抛错
+  assert.doesNotThrow(() => popup.focus());
+  assert.doesNotThrow(() => popup.postMessage('test', '*'));
 });
 
 test('computeInsertedValue 在选区插入文本', () => {
@@ -523,4 +629,51 @@ test('buildWorkspaceSwitchResultMessage：可选字段缺省时不出现（消�
   const msg = buildWorkspaceSwitchResultMessage({ via: 'dom', ok: true, workspaceId: 'ws-9' });
   assert.deepEqual(msg, { kind: 'bridgeWorkspaceSwitchResult', via: 'dom', workspaceId: 'ws-9', ok: true });
   assert.ok(!('reason' in msg) && !('error' in msg));
+});
+
+test('choosePasteTarget：四分支决策', () => {
+  // active.isComposer → 'active'
+  assert.equal(choosePasteTarget({ isComposer: true, isEditable: false }, true), 'active');
+  assert.equal(choosePasteTarget({ isComposer: true, isEditable: true }, true), 'active');
+  // active.isEditable (not composer) → 'active'
+  assert.equal(choosePasteTarget({ isComposer: false, isEditable: true }, true), 'active');
+  assert.equal(choosePasteTarget({ isComposer: false, isEditable: true }, false), 'active');
+  // not editable, hasComposer → 'composer'
+  assert.equal(choosePasteTarget({ isComposer: false, isEditable: false }, true), 'composer');
+  // not editable, no composer → 'active' (fallback)
+  assert.equal(choosePasteTarget({ isComposer: false, isEditable: false }, false), 'active');
+});
+
+test('isValueEditable：仅 input/textarea 为值可编辑', () => {
+  // input 有 value + selectionStart → true
+  assert.equal(isValueEditable({ value: 'hello', selectionStart: 0 }), true);
+  // textarea → true
+  assert.equal(isValueEditable({ value: '', selectionStart: 0, tagName: 'TEXTAREA' }), true);
+  // contenteditable 无 value/selectionStart → false
+  assert.equal(isValueEditable({ isContentEditable: true }), false);
+  // null/undefined → false
+  assert.equal(isValueEditable(null), false);
+  assert.equal(isValueEditable(undefined), false);
+  // value 不是 string → false
+  assert.equal(isValueEditable({ value: 123, selectionStart: 0 }), false);
+  // selectionStart 不是 number → false
+  assert.equal(isValueEditable({ value: 'hi', selectionStart: undefined }), false);
+});
+
+test('isStaleBridgeVersion：版本不一致判定', () => {
+  // 正常不一致
+  assert.equal(isStaleBridgeVersion('99.0.3', '0.3.33'), true);
+  assert.equal(isStaleBridgeVersion('99.0.3', '99.0.2'), true);
+  // 一致 → false
+  assert.equal(isStaleBridgeVersion('99.0.3', '99.0.3'), false);
+  // expected 为空 → false（无法判定，不算过期）
+  assert.equal(isStaleBridgeVersion('', '0.3.33'), false);
+  assert.equal(isStaleBridgeVersion(undefined, '0.3.33'), false);
+  assert.equal(isStaleBridgeVersion(null, '0.3.33'), false);
+  // actual 为空 → false（握手未带版本，无法判定）
+  assert.equal(isStaleBridgeVersion('99.0.3', ''), false);
+  assert.equal(isStaleBridgeVersion('99.0.3', undefined), false);
+  assert.equal(isStaleBridgeVersion('99.0.3', null), false);
+  // 双空 → false
+  assert.equal(isStaleBridgeVersion(undefined, undefined), false);
 });

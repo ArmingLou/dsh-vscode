@@ -523,6 +523,148 @@ export function isEditableElement(el) {
 }
 
 /**
+ * 判定编辑命令（如粘贴）的目标类型：终端 / 可编辑 / 页面。
+ *
+ * 当焦点在 xterm 终端内时，粘贴应路由到 xterm 的 helper textarea，
+ * 而非 DSH 的 composer 输入框；其它编辑命令（copy/cut/selectAll/undo/redo）
+ * 在终端内应直接放行，由 xterm 自行处理。
+ *
+ * 判定优先级：
+ *   1. target 或 activeElement 在 .xterm 内 → 'terminal'
+ *   2. activeElement 可编辑（textarea/input/contenteditable/[data-composer-input]）→ 'editable'
+ *   3. 否则 → 'page'
+ *
+ * @param {object|null} target 事件 target（keydown 的 e.target）
+ * @param {object|null} activeElement document.activeElement
+ * @returns {'terminal' | 'editable' | 'page'} 目标类型
+ */
+export function pasteTargetOf(target, activeElement) {
+  const isXterm = (el) => {
+    if (!el || typeof el !== 'object' || typeof el.closest !== 'function') return false;
+    return el.closest('.xterm') !== null;
+  };
+  if (isXterm(target) || isXterm(activeElement)) return 'terminal';
+  if (isEditableElement(activeElement)) return 'editable';
+  if (activeElement && typeof activeElement.closest === 'function' && activeElement.closest('[data-composer-input]') !== null) return 'editable';
+  return 'page';
+}
+
+/**
+ * 判定当前 copy 快捷键是否为「终端复制」手势（而非中断 SIGINT）。
+ *
+ * 语义：
+ *   metaKey && !ctrlKey → 复制（不依赖 platform，macOS Cmd+C / 任何平台外接键盘均可触发）
+ *   否则 ctrlKey && shiftKey && platform !== 'darwin' → 复制（Linux/Windows Ctrl+Shift+C）
+ *   其余 → false（放行，如 Ctrl+C = SIGINT）
+ *
+ * 不依赖 platform==='darwin' 判定 metaKey 路径，因为 Electron/webview 隐私设置
+ * 可能使 navigator.platform 为空串，导致 Mac 上 Cmd+C 被误判为非复制手势。
+ *
+ * @param {{ metaKey?: boolean, ctrlKey?: boolean, shiftKey?: boolean }} e 键盘事件
+ * @param {string} platform 平台标识（'darwin' / 'linux' / 'win32' 等，可为空串）
+ * @returns {boolean} true = 终端复制手势，应拦截并读取选区
+ */
+export function isTerminalCopyGesture(e, platform) {
+  if (!e || typeof e !== 'object') return false;
+  if (e.metaKey === true && e.ctrlKey !== true) return true;
+  if (platform !== 'darwin' && e.ctrlKey === true && e.shiftKey === true) return true;
+  return false;
+}
+
+/**
+ * 将 window.open 的 url 参数归一化为绝对 URL。
+ *
+ * - 空串 / undefined / 'about:blank' → 返回 ''（调用方应返回 popup 占位对象）
+ * - 合法 URL（含相对 URL，以 base 解析）→ 返回绝对 URL 字符串
+ * - 解析失败或危险协议 → 返回 ''
+ *
+ * @param {string|undefined|null} url window.open 的第一个参数
+ * @param {string} base 基准 URL（通常为 location.href）
+ * @returns {string} 绝对 URL 或 ''（表示不需要打开）
+ */
+export function resolveWindowOpenUrl(url, base) {
+  if (typeof url !== 'string' || url.trim() === '' || url.trim() === 'about:blank') return '';
+  try {
+    const abs = new URL(url, base || 'about:blank');
+    return abs.href;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 创建一个最小 WindowProxy 替身对象，供 VS Code webview 内 window.open 返回。
+ *
+ * VS Code webview 内 window.open 返回 null，导致 DSH 的登录/联系我们等
+ * window.open 流程静默卡死。此替身提供 popup 最小接口：
+ * - closed / opener：可读写
+ * - location：replace / assign 方法与 href setter，赋值时对白名单 URL 调 openExternal
+ * - close()：置 closed=true
+ * - focus() / postMessage()：空操作（webview 内无意义）
+ *
+ * @param {(absUrl: string) => void} openExternal 回调：白名单通过的绝对 URL 调用方负责转发
+ * @returns {object} 最小 popup 替身
+ */
+export function createBridgedPopup(openExternal) {
+  let _closed = false;
+  let _opener = null;
+  const openIfAllowed = (u) => {
+    if (_closed) return;
+    const abs = resolveWindowOpenUrl(u, '');
+    if (abs && isAllowedExternalUrl(abs)) {
+      openExternal(abs);
+    }
+  };
+  const location = {
+    get href() { return ''; },
+    set href(u) { openIfAllowed(u); },
+    replace(u) { openIfAllowed(u); },
+    assign(u) { openIfAllowed(u); },
+    toString() { return ''; },
+  };
+  return {
+    get closed() { return _closed; },
+    get opener() { return _opener; },
+    set opener(v) { _opener = v; },
+    get location() { return location; },
+    close() { _closed = true; },
+    focus() { /* no-op in webview */ },
+    postMessage() { /* no-op in webview */ },
+  };
+}
+
+/**
+ * 判定元素是否为「值可编辑」元素（拥有 .value 和 .selectionStart 的 input/textarea）。
+ *
+ * 与 isEditableElement 的区别：isEditableElement 对 contenteditable 也返回 true，
+ * 但 contenteditable 没有 .value/.selectionStart，无法使用 setSelectionRange；
+ * 本函数严格筛选出可以安全调用 el.select() / setSelectionRange() 的元素。
+ *
+ * @param {object|null} el 待判定元素
+ * @returns {boolean} true = input/textarea（值可编辑），false = contenteditable/其它
+ */
+export function isValueEditable(el) {
+  if (!el || typeof el !== 'object') return false;
+  return typeof el.value === 'string' && typeof el.selectionStart === 'number';
+}
+
+/**
+ * 判定桥接版本是否过期（页面实际运行的桥接版本 ≠ 随包版本）。
+ *
+ * 场景：DSH 实例（127.0.0.1:3080）在扩展更新前就已运行，页面加载的仍是旧版桥接，
+ * 导致新功能（如终端粘贴路由）不生效但用户以为已更新。
+ *
+ * @param {string|undefined|null} expected 随包桥接版本（如 "99.0.3"）
+ * @param {string|undefined|null} actual 握手回执中的桥接版本
+ * @returns {boolean} true = 页面运行的是旧版桥接，需提示
+ */
+export function isStaleBridgeVersion(expected, actual) {
+  if (typeof expected !== 'string' || expected === '') return false;
+  if (typeof actual !== 'string' || actual === '') return false;
+  return expected !== actual;
+}
+
+/**
  * 计算在字符串的 [start, end) 区间插入 text 后的新值（纯函数，供可编辑元素兜底写入）。
  *
  * @param {string|undefined|null} value 原值（textarea.value 等）
@@ -537,6 +679,24 @@ export function computeInsertedValue(value, start, end, text) {
   const s = Math.max(0, Math.min(Number.isFinite(start) ? start : v.length, v.length));
   const e = Math.max(s, Math.min(Number.isFinite(end) ? end : v.length, v.length));
   return v.slice(0, s) + text + v.slice(e);
+}
+
+/**
+ * 决定粘贴事件的目标元素策略（纯函数，供单测覆盖）。
+ *
+ * - active.isComposer → 'active'（焦点在 composer 内，直接用 activeElement）
+ * - active.isEditable → 'active'（焦点在其它可编辑元素，如设置页输入框）
+ * - hasComposer → 'composer'（焦点不在可编辑区域但有 composer，回退到它）
+ * - 否则 → 'active'（无可编辑焦点也无 composer，用 activeElement 做最后兜底）
+ *
+ * @param {{ isComposer: boolean, isEditable: boolean }} active 焦点元素属性快照
+ * @param {boolean} hasComposer 页面是否存在 [data-composer-input]
+ * @returns {'active' | 'composer'} 目标策略
+ */
+export function choosePasteTarget(active, hasComposer) {
+  if (active.isComposer || active.isEditable) return 'active';
+  if (hasComposer) return 'composer';
+  return 'active';
 }
 
 // 构造"读取剪贴板"消息（iframe 页面 → 父页面 → 扩展 → 系统剪贴板读取，供粘贴兜底）

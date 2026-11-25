@@ -105,6 +105,38 @@ export function isDuplicateOrSelectionClick(event: unknown, selection: unknown):
 /** 判定元素是否为可编辑元素（textarea / 可输入 input / contenteditable） */
 export function isEditableElement(el: unknown): boolean;
 
+/** 编辑命令的目标类型：终端 / 可编辑 / 页面 */
+export type PasteTarget = 'terminal' | 'editable' | 'page';
+
+/**
+ * 判定编辑命令（如粘贴）的目标类型。
+ * target/activeElement 在 .xterm 内 → 'terminal'；
+ * activeElement 可编辑或在 [data-composer-input] 内 → 'editable'；
+ * 否则 → 'page'。
+ */
+export function pasteTargetOf(target: unknown, activeElement: unknown): PasteTarget;
+
+/**
+ * 判定当前 copy 快捷键是否为「终端复制」手势。
+ * macOS：Cmd+C（metaKey && !ctrlKey）；其它：Ctrl+Shift+C。
+ */
+export function isTerminalCopyGesture(e: unknown, platform: string): boolean;
+
+/**
+ * 将 window.open 的 url 归一化为绝对 URL。
+ * 空/about:blank → ''；合法 URL → 绝对 URL；解析失败 → ''。
+ */
+export function resolveWindowOpenUrl(url: string | undefined | null, base: string): string;
+
+/** 最小 WindowProxy 替身：closed/opener/location.replace/assign/href/close/focus/postMessage */
+export function createBridgedPopup(openExternal: (absUrl: string) => void): object;
+
+/** 判定元素是否为值可编辑（拥有 .value + .selectionStart，即 input/textarea） */
+export function isValueEditable(el: unknown): boolean;
+
+/** 判定桥接版本是否过期：expected ≠ actual（空值不判为过期） */
+export function isStaleBridgeVersion(expected: string | undefined | null, actual: string | undefined | null): boolean;
+
 /** 计算在 [start, end) 选区插入 text 后的新值（越界/负值归一） */
 export function computeInsertedValue(
   value: string | null | undefined,
@@ -112,6 +144,20 @@ export function computeInsertedValue(
   end: number,
   text: string,
 ): string;
+
+/** 粘贴目标策略：'active' 使用 activeElement，'composer' 使用 [data-composer-input] */
+export type PasteTargetChoice = 'active' | 'composer';
+
+/**
+ * 决定粘贴事件的目标元素策略。
+ * active.isComposer || active.isEditable → 'active'
+ * hasComposer → 'composer'
+ * 否则 → 'active'
+ */
+export function choosePasteTarget(
+  active: { isComposer: boolean; isEditable: boolean },
+  hasComposer: boolean,
+): PasteTargetChoice;
 
 /** 构造"读取剪贴板"消息（iframe 页面 → 父页面 → 扩展 → 系统剪贴板读取，粘贴兜底用） */
 export function buildReadTextMessage(requestId: string): { kind: 'readText'; requestId: string };

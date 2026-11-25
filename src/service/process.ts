@@ -47,6 +47,29 @@ export function stdioGuardEnv(
   }
 }
 
+/**
+ * Locale UTF-8 兜底：若 LANG/LC_ALL/LC_CTYPE 均未设置（undefined 或空串），
+ * 则按平台注入 LANG + LC_CTYPE，确保 PTY 终端不会落入 C/POSIX locale
+ * （会导致中文等多字节字符列宽计算错误、行编辑重绘乱码）。
+ *
+ * - darwin → 'en_US.UTF-8'
+ * - linux/其它 POSIX → 'C.UTF-8'
+ * - win32 → 不注入（Windows 终端不靠这些变量）
+ * - 任一已有值则完全不动（不覆盖用户设置）
+ *
+ * 纯函数，便于单测。
+ */
+export function withUtf8Locale(
+  env: NodeJS.ProcessEnv,
+  platform: string = process.platform,
+): NodeJS.ProcessEnv {
+  if (platform === 'win32') return env;
+  const has = (v: string | undefined): boolean => v !== undefined && v !== '';
+  if (has(env.LANG) || has(env.LC_ALL) || has(env.LC_CTYPE)) return env;
+  const locale = platform === 'darwin' ? 'en_US.UTF-8' : 'C.UTF-8';
+  return { ...env, LANG: locale, LC_CTYPE: locale };
+}
+
 /** 最小子进程接口（真实 ChildProcess 结构上兼容，测试可注入假实现） */
 export interface ChildProcessLike {
   pid?: number;
@@ -616,7 +639,7 @@ export function createProcessRunner(
         stdio: ['ignore', 'pipe', 'pipe'],
         // 共享服务的进程存活与「启动它的窗口」解耦：注入 stdio 兜底 shim，
         // 避免本窗口宿主退出后管道读端关闭 → dsh 写 stdout EPIPE 崩溃（见 stdioGuardEnv）
-        env: stdioGuardEnv(process.env),
+        env: withUtf8Locale(stdioGuardEnv(process.env), platform),
         // cwd 仅在显式传入时指定，避免覆盖 spawn 自身对缺省 cwd 的处理
         ...(sanitizedCwd === undefined ? {} : { cwd: sanitizedCwd }),
       };

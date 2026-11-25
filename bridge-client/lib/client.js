@@ -408,7 +408,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "0.3.36";
+    const BRIDGE_VERSION = "99.0.4";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -543,19 +543,79 @@ window.__ModuleLoader__.load({
       el.dispatchEvent(new Event("input", { bubbles: true }));
     }
 
-    // 向 Lexical composer 派发粘贴事件（S3′：Lexical 正式粘贴通道）
-    // 优先找 [data-composer-input]（DSH 的 Lexical 输入节点），向其派发带 DataTransfer 的
-    // ClipboardEvent("paste")，让 Lexical 的 paste 处理器自行处理插入与格式化。
-    // 找不到 composer 时回退到 activeElement；派发失败时回退到 insertTextIntoFocused。
-    function dispatchPasteToComposer(text) {
-      var target = document.querySelector("[data-composer-input]");
+    // 向焦点或 Lexical composer 派发粘贴事件（S3′：Lexical 正式粘贴通道）
+    // 用 choosePasteTarget 决定目标策略：'active' 取 activeElement，'composer' 取 [data-composer-input]。
+    // 派发失败时回退到 insertTextIntoFocused；active 派发抛错时回退 composer。
+    function dispatchPasteToFocused(text) {
+      var active = document.activeElement;
+      var activeInfo = {
+        isComposer: !!(active && typeof active.closest === "function" && active.closest("[data-composer-input]")),
+        isEditable: isEditableElement(active),
+      };
+      var hasComposer = !!document.querySelector("[data-composer-input]");
+      var choice = choosePasteTarget(activeInfo, hasComposer);
+      var target = null;
+      if (choice === "composer") {
+        target = document.querySelector("[data-composer-input]");
+      }
+      // 'active' 或 composer 查找失败 → 用 activeElement
       if (!target) {
-        target = document.activeElement;
+        target = active;
         if (!target) {
-          console.warn("[dsh-vscode-bridge] paste: 无可派发目标（[data-composer-input] 和 activeElement 均为空）");
+          console.warn("[dsh-vscode-bridge] paste: 无可派发目标（activeElement 为空）");
           return false;
         }
-        console.warn("[dsh-vscode-bridge] paste: [data-composer-input] 未找到，回退到 activeElement");
+        if (choice === "composer") {
+          console.warn("[dsh-vscode-bridge] paste: [data-composer-input] 未找到，回退到 activeElement");
+        }
+      }
+      try {
+        var dt = new DataTransfer();
+        dt.setData("text/plain", text);
+        var evt = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        var dispatched = target.dispatchEvent(evt);
+        // dispatchEvent 返回 false 表示事件被 preventDefault。DSH 的 Lexical composer 在
+        // PASTE_COMMAND 里先 preventDefault 再插入文本，因此 false 代表"已被页面消费"，
+        // 必须视为成功；否则再走 insertText 会插入第二份（v0.3.38 的重复粘贴问题）。
+        if (!dispatched || evt.defaultPrevented) {
+          return true;
+        }
+        return false;
+      } catch (err) {
+        // active 派发失败时回退 composer（如设置页输入框派发抛错）
+        if (choice === "active" && hasComposer) {
+          var composer = document.querySelector("[data-composer-input]");
+          if (composer) {
+            console.warn("[dsh-vscode-bridge] paste: activeElement 派发失败，回退到 [data-composer-input]: " + String((err && err.message) || err));
+            try {
+              var dt2 = new DataTransfer();
+              dt2.setData("text/plain", text);
+              var evt2 = new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt2 });
+              var dispatched2 = composer.dispatchEvent(evt2);
+              if (!dispatched2 || evt2.defaultPrevented) return true;
+            } catch { /* 回退也失败 */ }
+          }
+        }
+        console.warn("[dsh-vscode-bridge] paste: ClipboardEvent 派发失败，回退到 insertTextIntoFocused: " + String((err && err.message) || err));
+        return false;
+      }
+    }
+
+    // 向 xterm 终端派发粘贴事件：找到 xterm 的 helper textarea，派发带 DataTransfer 的 ClipboardEvent。
+    // xterm 自身监听 textarea 上的 paste 事件并 stopPropagation，故可被接住。
+    // 派发失败时回退为 insertText + input 事件。
+    function dispatchPasteToTerminal(text) {
+      var target = document.activeElement;
+      if (!target || !(target.classList && target.classList.contains("xterm-helper-textarea"))) {
+        target = document.querySelector(".xterm textarea");
+      }
+      if (!target) {
+        console.warn("[dsh-vscode-bridge] paste-terminal: 未找到 xterm textarea 目标");
+        return false;
       }
       try {
         var dt = new DataTransfer();
@@ -567,13 +627,41 @@ window.__ModuleLoader__.load({
         });
         var dispatched = target.dispatchEvent(evt);
         if (!dispatched) {
-          console.warn("[dsh-vscode-bridge] paste: ClipboardEvent 被 preventDefault 取消，回退到 insertTextIntoFocused");
+          console.warn("[dsh-vscode-bridge] paste-terminal: ClipboardEvent 被 preventDefault 取消（目标: <" + target.tagName + "> class=" + (target.className || "(none)") + "），回退到 insertText");
           return false;
         }
         return true;
       } catch (err) {
-        console.warn("[dsh-vscode-bridge] paste: ClipboardEvent 派发失败，回退到 insertTextIntoFocused: " + String((err && err.message) || err));
+        console.warn("[dsh-vscode-bridge] paste-terminal: ClipboardEvent 派发失败（目标: <" + target.tagName + "> class=" + (target.className || "(none)") + "），回退到 insertText: " + String((err && err.message) || err));
         return false;
+      }
+    }
+
+    // 读取 xterm 终端选区文本：向 .xterm 元素派发合成的 copy 事件（带 DataTransfer），
+    // xterm 的 copy 处理器会把 selectionText 写入 clipboardData；之后从中读取。
+    // 无选区时返回空字符串。
+    function readXtermSelection() {
+      var xtermEl = document.querySelector(".xterm");
+      if (!xtermEl) {
+        console.debug("[dsh-vscode-bridge] readXtermSelection: 未找到 .xterm 元素");
+        return "";
+      }
+      try {
+        var dt = new DataTransfer();
+        var evt = new ClipboardEvent("copy", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        xtermEl.dispatchEvent(evt);
+        var text = dt.getData("text/plain");
+        if (!text) {
+          console.debug("[dsh-vscode-bridge] readXtermSelection: xterm 无选区文本");
+        }
+        return text || "";
+      } catch (err) {
+        console.warn("[dsh-vscode-bridge] readXtermSelection: 派发 copy 事件失败: " + String((err && err.message) || err));
+        return "";
       }
     }
 
@@ -653,46 +741,65 @@ window.__ModuleLoader__.load({
     async function handleEditCommand(cmd) {
       switch (cmd) {
         case "copy": {
-          // 优先 execCommand（立即且不移动选区）；失败则把选区文本经桥接写入系统剪贴板
-          if (tryExecCommand("copy")) return;
-          console.warn("[dsh-vscode-bridge] execCommand('copy') failed, falling back to bridge clipboard");
-          const text = readSelectionText();
-          if (!text) return;
-          try {
-            await copyViaBridge(text);
-          } catch {
-            // 写剪贴板失败：静默放弃（与没有选区时按 Cmd+C 行为一致）
+          // v0.3.40：终端内复制走 readXtermSelection → copyViaBridge（xterm canvas 选区
+          // 对 execCommand('copy') 和 window.getSelection() 都不可见）。
+          const copyTarget = pasteTargetOf(null, document.activeElement);
+          if (copyTarget === "terminal") {
+            const termText = readXtermSelection();
+            if (!termText) {
+              console.debug("[dsh-vscode-bridge] copy-terminal: xterm 无选区，跳过");
+              return;
+            }
+            try {
+              await copyViaBridge(termText);
+            } catch {
+              console.warn("[dsh-vscode-bridge] copy-terminal: copyViaBridge 失败");
+            }
+            return;
           }
+          // v99.0.2：插件模式一律先 readSelectionText + copyViaBridge（webview 内
+          // execCommand('copy') 可能返回 true 但实际没写剪贴板）；空选区才 execCommand 兜底
+          const copyText = readSelectionText();
+          if (copyText) {
+            try {
+              await copyViaBridge(copyText);
+            } catch {
+              // 写剪贴板失败：静默放弃
+            }
+            return;
+          }
+          // 无选区文本：execCommand 兜底（可能选中整行等不可读选区）
+          if (tryExecCommand("copy")) return;
           break;
         }
         case "cut": {
-          if (tryExecCommand("cut")) return;
-          console.warn("[dsh-vscode-bridge] execCommand('cut') failed, falling back to bridge clipboard");
+          // v99.0.2：先取选区文本 + copyViaBridge，再删除选区
           const el = focusedEditable();
-          if (!el) return;
-          const text = readSelectionText();
+          const cutText = readSelectionText();
           // 剪贴板内容取 textarea 选区（readSelectionText 的 window.getSelection 在
           // 输入框内可能读不到），因此优先直接从元素选区读值
           const elText =
-            typeof el.value === "string" && typeof el.selectionStart === "number"
+            el && typeof el.value === "string" && typeof el.selectionStart === "number"
               ? el.value.slice(el.selectionStart, el.selectionEnd)
-              : text;
-          if (!elText) return;
-          try {
-            await copyViaBridge(elText);
-          } catch {
+              : cutText;
+          if (elText) {
+            try {
+              await copyViaBridge(elText);
+            } catch {
+              return;
+            }
+            if (el) {
+              // 删除选区并同步 React 状态
+              insertTextIntoFocused(el, "");
+            }
             return;
           }
-          // 删除选区并同步 React 状态
-          insertTextIntoFocused(el, "");
+          // 无选区文本：execCommand 兜底
+          if (tryExecCommand("cut")) return;
           break;
         }
         case "paste": {
-          // S3′：不再调用 document.execCommand("paste")（iframe 内无效），
-          // 也不直接用 insertTextIntoFocused 写 el.value（对 contenteditable 无效）。
-          // 改为经桥接读取剪贴板文本后，向 [data-composer-input] 派发
-          // ClipboardEvent("paste") + DataTransfer，让 Lexical 自行处理插入。
-          // 派发失败时回退到 insertTextIntoFocused（textarea/input 场景仍可用）。
+          // v0.3.37：根据焦点目标分流粘贴——终端走 xterm，可编辑走 composer/focused，页面走 composer。
           let text = null;
           try {
             text = await readViaBridge();
@@ -700,16 +807,30 @@ window.__ModuleLoader__.load({
             return;
           }
           if (typeof text !== "string" || text === "") return;
-          if (dispatchPasteToComposer(text)) return;
-          // 最终兜底：insertTextIntoFocused 对 textarea/input 仍有效
+          const target = pasteTargetOf(null, document.activeElement);
+          if (target === "terminal") {
+            if (dispatchPasteToTerminal(text)) return;
+            const ta = document.querySelector(".xterm textarea") || document.activeElement;
+            if (ta) { insertTextIntoFocused(ta, text); return; }
+            console.warn("[dsh-vscode-bridge] paste-terminal: 所有派发路径失败，粘贴文本丢失");
+            return;
+          }
+          if (dispatchPasteToFocused(text)) return;
           const el = focusedEditable();
           if (!el) return;
           insertTextIntoFocused(el, text);
           break;
         }
-        case "selectAll":
+        case "selectAll": {
+          // v99.0.3：值可编辑（input/textarea）用 el.select()/setSelectionRange；
+          // contenteditable（如 Lexical）没有 .value/.selectionStart → 回退 execCommand
+          const saEl = focusedEditable();
+          if (saEl && isValueEditable(saEl)) {
+            try { saEl.select(); } catch { /* select 失败 */ }
+            break;
+          }
+          // contenteditable 或无聚焦可编辑元素：execCommand + Selection API 兜底
           if (!tryExecCommand("selectAll")) {
-            // execCommand('selectAll') 失败时用 Selection API 兜底
             try {
               var sel = window.getSelection();
               if (sel) {
@@ -723,6 +844,7 @@ window.__ModuleLoader__.load({
             }
           }
           break;
+        }
         case "undo":
         case "redo":
           // 撤销/重做：不本地模拟（React 受控输入的原生撤销栈为空、快照栈会遮蔽
@@ -745,7 +867,8 @@ window.__ModuleLoader__.load({
       "#dsh-bridge-menu button:disabled{opacity:.38;cursor:default;}" +
       "#dsh-bridge-menu .dsh-bridge-sep{height:1px;background:#454545;margin:4px 8px;}" +
       "#dsh-bridge-menu .dsh-bridge-ok{color:#89d185;}" +
-      "#dsh-bridge-menu button:focus{outline:none;}";
+      "#dsh-bridge-menu button:focus{outline:none;}" +
+      "#dsh-bridge-menu .dsh-bridge-footer{padding:3px 10px;font-size:11px;color:#888;pointer-events:none;user-select:none;}";
     let menuEl = null;
     let menuCopyBtn = null;
     let menuPasteBtn = null;
@@ -755,6 +878,16 @@ window.__ModuleLoader__.load({
 
     // 按当前焦点/选区状态刷新菜单项的可用性
     function updateMenuEnabled() {
+      const target = pasteTargetOf(null, document.activeElement);
+      if (target === "terminal") {
+        var xtermSel = readXtermSelection();
+        menuCopyBtn.disabled = xtermSel === "";
+        menuPasteBtn.disabled = false;
+        menuCutBtn.disabled = true;
+        menuUndoBtn.disabled = true;
+        menuRedoBtn.disabled = true;
+        return;
+      }
       const editable = focusedEditable();
       const hasSelection = readSelectionText() !== "";
       menuCopyBtn.disabled = !hasSelection;
@@ -799,6 +932,10 @@ window.__ModuleLoader__.load({
       menuUndoBtn = mkBtn("撤销", "undo");
       menuRedoBtn = mkBtn("重做", "redo");
       menuEl.append(menuCopyBtn, menuPasteBtn, menuCutBtn, menuSelectAllBtn, sep(), menuUndoBtn, menuRedoBtn);
+      var footer = document.createElement("div");
+      footer.className = "dsh-bridge-footer";
+      footer.textContent = "\u6865\u63A5 v" + BRIDGE_VERSION;
+      menuEl.append(footer);
       document.body.append(menuEl);
       // 菜单自身点击不冒泡到"关闭菜单"的全局监听
       menuEl.addEventListener("pointerdown", (e) => e.stopPropagation());
@@ -837,6 +974,9 @@ window.__ModuleLoader__.load({
     function bindLinkInterception() {
       document.addEventListener("click", (e) => {
         if (bridgeToken === "") return; // 未握手（普通浏览器打开）不激活
+        // v0.3.40：DSH 自身 onClick 已 preventDefault 时（如充值按钮 showPage 走站内页），
+        // 不再额外弹系统浏览器
+        if (e.defaultPrevented) return;
         const target = e.target;
         if (!target || typeof target.closest !== "function") return;
         // 外链：DSH 前端渲染为 <a target="_blank">，白名单校验后转发系统浏览器打开
@@ -955,6 +1095,23 @@ window.__ModuleLoader__.load({
           hideMenu();
           return; // 不 preventDefault / 不 stopPropagation
         }
+        // v0.3.40：终端内编辑命令分流——
+        // paste：始终拦截（避免 VS Code 吞键/双发，路由到 xterm）。
+        // copy：仅「复制手势」时拦截并读 xterm 选区写系统剪贴板；
+        //   macOS Cmd+C = 复制，Ctrl+C = SIGINT（放行）；
+        //   Windows/Linux Ctrl+Shift+C = 复制，Ctrl+C = SIGINT（放行）。
+        // 其它命令（cut/selectAll/undo/redo）一律放行给终端自行处理。
+        const target = pasteTargetOf(e.target, document.activeElement);
+        if (target === "terminal") {
+          if (cmd === "paste") {
+            // paste 始终拦截
+          } else if (cmd === "copy" && isTerminalCopyGesture(e, navigator.platform || "")) {
+            // 终端复制手势：拦截并走 handleEditCommand
+          } else {
+            hideMenu();
+            return; // 放行：不 preventDefault / 不 stopPropagation
+          }
+        }
         // 捕获阶段拦截：阻止事件继续传播，避免 DSH 自身处理器或 VS Code 二次处理产生冲突
         e.preventDefault();
         e.stopPropagation();
@@ -1009,6 +1166,9 @@ window.__ModuleLoader__.load({
         // 诊断日志：页面可据此确认握手成功与降级开关状态（排查“图片上传不生效”用）
         console.log("[dsh-vscode-bridge] handshake ok, v" + BRIDGE_VERSION + ", imageFallback=" + imageFallbackEnabled + ", shortcuts=" + Object.keys(bridgeShortcuts).length);
         // 附件图片捕获已由工厂期常驻绑定（bindImageCapture），此处仅刷新开关即可生效
+        // v99.0.1：window.open 覆盖也在握手成功后安装一次
+        installWindowOpenOverride();
+        installNativeCopyListener();
         // 回执统一用 core.js 的 buildSyncWorkspaceAck 构造，形状与工作区同步回执一致
         // （{ kind: 'bridgeAck', ok }，不带 token 字段）；顶层 webview 靠 origin + source
         // 校验消息来源，按 { kind: 'bridgeAck', ok } 解析，避免同 kind 两种形状。
@@ -1121,6 +1281,64 @@ window.__ModuleLoader__.load({
 
     // DOM 附件捕获：change(文件选择)/drop(拖拽)/paste(粘贴) 三路，捕获阶段先于 DSH 处理器
     // 注：本函数在握手成功时由 hello 分支调用（绑定一次即常驻，内部用开关过滤）
+
+    // —— window.open 拦截：VS Code webview 内 window.open 返回 null，导致 DSH 的
+    // 登录/联系我们等流程静默卡死。覆盖后：白名单 URL 经桥接转发系统浏览器打开，
+    // 返回最小 popup 替身对象（closed/opener/location.replace/assign/href/close/focus/postMessage），
+    // 使登录流程拿到对象后可继续操作 location 并最终 close()。
+    // 未握手时完全不覆盖，避免普通浏览器环境受影响。
+    let windowOpenInstalled = false;
+    function installWindowOpenOverride() {
+      if (windowOpenInstalled) return;
+      windowOpenInstalled = true;
+      const origOpen = window.open;
+      window.open = function (url, target, features) {
+        // 未握手时走原生
+        if (bridgeToken === "") return origOpen.call(window, url, target, features);
+        const abs = resolveWindowOpenUrl(url, location.href);
+        // about:blank / 空串：返回 popup 替身（登录流程靠它拿对象后赋 location）
+        if (!abs) {
+          return createBridgedPopup(function (absUrl) {
+            parent.postMessage(buildOpenExternalMessage(absUrl), "*");
+          });
+        }
+        // 白名单通过：经桥接转发系统浏览器
+        if (isAllowedExternalUrl(abs)) {
+          parent.postMessage(buildOpenExternalMessage(abs), "*");
+          return createBridgedPopup(function (absUrl) {
+            parent.postMessage(buildOpenExternalMessage(absUrl), "*");
+          });
+        }
+        // 其它（非 http/https，如 javascript:/file: 等）：调原生保留原行为
+        return origOpen.call(window, url, target, features);
+      };
+    }
+
+    // v99.0.4：监听原生 copy 事件，作为 keydown 拦截的兜底。
+    // macOS / VS Code 里 Cmd+C 可能被 Electron 菜单 role 先消费、keydown 到不了页面；
+    // 原生 copy 事件仍会触发，此处拦截并走桥接写入系统剪贴板。
+    // keydown 路径 preventDefault 后不会再触发原生 copy，故不会双写。
+    let nativeCopyListenerInstalled = false;
+    function installNativeCopyListener() {
+      if (nativeCopyListenerInstalled) return;
+      nativeCopyListenerInstalled = true;
+      document.addEventListener("copy", function (e) {
+        if (bridgeToken === "") return;
+        var isTerminal = pasteTargetOf(null, document.activeElement) === "terminal";
+        var text = "";
+        if (e.clipboardData && typeof e.clipboardData.getData === "function") {
+          try { text = e.clipboardData.getData("text/plain") || ""; } catch (_) {}
+        }
+        if (!text) {
+          text = isTerminal ? readXtermSelection() : readSelectionText();
+        }
+        if (!text) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void copyViaBridge(text);
+      });
+    }
+
     function bindImageCapture() {
       if (bindImageCapture.bound) return; bindImageCapture.bound = true;
       document.addEventListener("change", (e) => {

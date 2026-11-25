@@ -24,6 +24,7 @@ import {
 import { cleanupAllImageCaches, cleanupStaleImageCaches } from './bridge/host';
 import * as nodeFs from 'node:fs/promises';
 import { evaluateBridgeStatus, bridgeWarningText } from './bridge/status';
+import { isStaleBridgeVersion } from '../bridge-client/lib/core.js';
 
 let manager: ServiceManager | null = null;
 let output: vscode.OutputChannel | null = null;
@@ -203,7 +204,15 @@ export function activate(context: vscode.ExtensionContext): void {
   let evalTimer: NodeJS.Timeout | undefined;
   let panelOpened = false; // 是否已有面板打开过（触发握手超时的前提之一）
   let warningShown = false; // 本次会话是否已弹过降级警告（防止重复弹）
+  let staleVersionWarned = false; // 本次会话是否已弹过桥接版本不一致警告
   let handshakeRetries = 0; // 握手超时后的自动重载重试次数（每个就绪周期最多 1 次；防无限重载）
+
+  /** 随包桥接版本（从 bridge-client/package.json 读取一次，用于比对握手回执版本） */
+  let bundledBridgeVersion: string | undefined;
+  try {
+    const pkg = JSON.parse(readFileSync(join(__dirname, 'bridge-client', 'package.json'), 'utf8'));
+    bundledBridgeVersion = typeof pkg.version === 'string' ? pkg.version : undefined;
+  } catch { bundledBridgeVersion = undefined; }
 
   /** 桥接安装参数（dshHome / bridgeSourceDir 全插件共用，避免三处重复拼接；Windows 装配第三安装目标） */
   const installOpts = {
@@ -241,6 +250,7 @@ export function activate(context: vscode.ExtensionContext): void {
   function logInstallResult(result: BridgeInstallResult): void {
     appendLog(
       `[bridge] install: status=${result.status} source=${installOpts.bridgeSourceDir}` +
+      ` bundled=${bundledBridgeVersion ?? '(unknown)'}` +
       ` dshHome=${installOpts.dshHome} profile=${result.profileDir ?? '(none)'}` +
       ` registration=${result.registration ?? '-'} dependency=${result.dependency ?? '-'}` +
       (result.repairedTargets && result.repairedTargets.length > 0
@@ -354,16 +364,42 @@ export function activate(context: vscode.ExtensionContext): void {
   /** 握手回执回调（面板注入）：记录结果、取消超时、同步提示条（握手已发生，无论成败） */
   function onBridgeAck(ok: boolean, version?: string): void {
     // 日志带桥接版本：页面里跑的是哪个版本的桥接代码一目了然（排查“装了新版还在跑旧行为”用）
-    appendLog(`[bridge] handshake ${ok ? 'ok' : 'failed'}${version ? ` (bridge v${version})` : ''}`);
+    appendLog(`[bridge] handshake ${ok ? 'ok' : 'failed'}${version ? ` (bridge v${version})` : ''}${bundledBridgeVersion ? ` (bundled v${bundledBridgeVersion})` : ''}`);
     handshakeOk = ok;
     handshakeRetries = 0; // 新握手周期重置自动重载计数
     clearHandshakeTimer();
     if (ok) {
       setBridgeTrouble(false); // 握手成功：隐藏「加载异常」提示条（页面已正常工作）
+      // 检测桥接版本不一致：页面实际运行的桥接版本 ≠ 随包版本
+      if (isStaleBridgeVersion(bundledBridgeVersion, version)) {
+        appendLog(`[bridge] stale: page runs v${version}, bundled v${bundledBridgeVersion}`);
+        showStaleVersionWarning(version!);
+      }
     } else {
       setBridgeTrouble(true); // 页面已加载但桥接失败：点亮提示条供「重试安装桥接」
       evaluateAndWarn();
     }
+  }
+
+  /** 桥接版本不一致时提示用户（每个会话最多一次） */
+  function showStaleVersionWarning(actualVersion: string): void {
+    if (staleVersionWarned) return;
+    staleVersionWarned = true;
+    const snapshot = manager?.getSnapshot();
+    const authority = snapshot?.url ? new URL(snapshot.url).host : '127.0.0.1:3080';
+    const owned = snapshot?.owned === true;
+    const key = owned ? 'bridge.staleVersion' : 'bridge.staleVersionExternal';
+    const vars = { authority, actual: actualVersion, expected: bundledBridgeVersion ?? '?' };
+    const actionKey = owned ? 'bridge.staleRestart' : 'bridge.staleViewLogs';
+    void vscode.window
+      .showWarningMessage(t(key, vars), t(actionKey))
+      .then((choice) => {
+        if (choice === t('bridge.staleRestart')) {
+          void retryBridge();
+        } else if (choice === t('bridge.staleViewLogs')) {
+          output?.show(true);
+        }
+      });
   }
 
   /** 重渲染面板（iframe 重载；供握手超时自动重试与外部调用） */
