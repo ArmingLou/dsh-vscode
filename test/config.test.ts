@@ -12,7 +12,7 @@ test('合法配置原样通过', () => {
     host: 'localhost', port: 4000, autoStart: false, stopOnExit: false, extraArgs: ['--trusted-host', 'x:1'],
     bridgeEnabled: true, workspaceRootIndex: 0, silenceWarning: false, executablePath: '',
     openInBrowser: false, remoteEnabled: false, imageFallback: true, shortcuts: DEFAULTS.shortcuts,
-    externalToken: '', rememberLaunchToken: true, workspaceSwitch: 'auto',
+    externalToken: '', rememberLaunchToken: true, workspaceSwitch: 'auto', proxyPort: 0,
   });
 });
 

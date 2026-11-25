@@ -176,6 +176,45 @@ test('401 但响应体不含 dsh 认证提示（其他服务的鉴权错误）�
   }
 });
 
+test('401 HTML 认证页含 "Connect to this Host" 标题 → dsh-unauthenticated', async () => {
+  const html = '<!doctype html><html lang="en"><head><title>Connect to this Host</title><style>:root{--dsw-font-family:sans}</style></head><body><form>...</form></body></html>';
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000), 'dsh-unauthenticated');
+  } finally {
+    server.close();
+  }
+});
+
+test('401 HTML 含 --dsw- CSS 变量前缀 → dsh-unauthenticated', async () => {
+  const html = '<!doctype html><html><head><style>body{color:var(--dsw-primary)}</style></head><body>auth</body></html>';
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000), 'dsh-unauthenticated');
+  } finally {
+    server.close();
+  }
+});
+
+test('401 HTML 无 dsh 标记（Nginx 401 页面）→ foreign', async () => {
+  const html = '<html><head><title>401 Authorization Required</title></head><body><center>nginx</center></body></html>';
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000), 'foreign');
+  } finally {
+    server.close();
+  }
+});
+
 test('带会话 Cookie 探测：200 + __DSH_BOOT__ → dsh（Cookie 头已送达）', async () => {
   const { server, port } = await serve((req, res) => {
     if (req.headers.cookie === 'dsh-auth-test=SESSION1') {

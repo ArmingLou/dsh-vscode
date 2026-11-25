@@ -28,6 +28,7 @@ export type PanelMessage =
   | { type: 'bridgeShortcut'; combo: string; key?: string; code?: string }
   | { type: 'bridgeCaps'; caps: string[] }
   | { type: 'bridgeWorkspaceSwitchResult'; workspaceId: string; via: 'api' | 'dom' | 'none'; ok?: boolean; reason?: string; error?: string }
+  | { type: 'bridgeStorageSync'; key: string; value: string | null }
   | { type: 'reloadPage' }
   | { type: 'retryBridgeInstall' };
 
@@ -251,6 +252,16 @@ if (iframeEl) {
         ok: d.ok,
         ...(typeof d.reason === 'string' ? { reason: d.reason } : {}),
         ...(typeof d.error === 'string' ? { error: d.error } : {}),
+      });
+      return;
+    }
+    // localStorage 持久化同步：iframe 内 restore.js hook 到 dsh.forge-viewed.v1.* 键变更 →
+    // postMessage 到外层 → 扩展写 globalState（跨端口/跨重启持久化）
+    if (d && d.kind === 'storageSync' && typeof d.key === 'string' && e.source === iframeEl.contentWindow) {
+      vscode.postMessage({
+        type: 'bridgeStorageSync',
+        key: d.key,
+        value: typeof d.value === 'string' ? d.value : null,
       });
       return;
     }

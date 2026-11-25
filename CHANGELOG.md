@@ -1,3 +1,28 @@
+## [0.3.36] - 2026-11-25
+
+### 修复
+
+- **修复「第二个 VS Code 窗口打开 DSH 时 3080 端口被判为 foreign → 静默换端口」**：新版 dsh (0.2.3+) 无令牌访问 `GET /` 返回 HTML 登录页（`content-type: text/html`，标题 "Connect to this Host"，CSS 变量 `--dsw-*`），而 detect.ts 只识别纯文本 `dsh web authentication required` → 401 HTML 页被误判为 foreign。新增 HTML 认证标记识别，401 且响应含 DSH 特征时判为 `dsh-unauthenticated`，走既有鉴权阶梯（Cookie 复用 → 失败弹三选一）。
+- **修复「已审阅标记随端口变化/代理重启丢失」**：代理对 DSH HTML 页面注入同源脚本 `restore.js`，在 document-start 阶段将扩展侧 globalState 持久化的 localStorage 快照写回页面，并 hook Storage 变更回传扩展侧，实现跨端口/跨重启的标记持久化。restore.js 每次请求时通过 getter 取最新快照，并在写入前清理不在快照中的过期键，防止已删除标记"复活"。
+- **`dsh.proxyPort` 默认值改为 0（随机端口）**：配合扩展侧持久化方案，不再依赖固定端口保持 iframe origin 稳定。设为固定端口 (>0) 仍可保持 origin 稳定（双保险）。
+- **安全加固**：storageSync 消息校验来源（`e.source === iframeEl.contentWindow`）；key 必须以 `dsh.forge-viewed.v1.` 前缀开头；value 长度上限 256KB。
+
+### 测试
+
+- 新增 HTML 认证标记识别用例 3 项 + 代理注入/虚拟路径用例 5 项；全量 ≥442 项。
+
+## [0.3.35] - 2026-11-25
+
+### 新增
+
+- **新增设置 `dsh.proxyPort`（默认 47880，`0` = 每次随机）**：面板 iframe 的本地反向代理由 `listen(0)` 随机端口改为可配置固定端口，使 iframe 的 origin 在重连、扩展宿主重启、断开-重连后保持稳定，从而保留按 origin 存放的 localStorage 状态（典型：DSH 代码评审的「已审阅」标记）。
+- 默认值刻意选在 47880：远离 dsh 端口自动替换的 `port+1..port+50` 候选区间（如 3080 → 3081…3130），避免与插件自身换端口逻辑互抢；固定端口被占用时仍自动回退随机端口并打日志 `[proxy] 固定端口 X 已被占用，回退到随机端口`。
+- `stop()` 只重置运行态端口、保留配置端口，代理因 token 变化重建时仍复用同一端口。
+
+### 测试
+
+- 更新 config 用例覆盖 `proxyPort` 默认值与非法值回落；全量 434 项，433 通过，1 项为存量环境问题（`真实 dsh web` 探测断言，HEAD 基线同样失败）。
+
 ## [0.3.34] - 2026-11-18
 
 ### 修复

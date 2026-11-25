@@ -2,7 +2,7 @@
   "name": "dsh-vscode-panel",
   "displayName": "DSH",
   "description": "在 VS Code 侧边栏中使用 DeepSeek Harness（DSH）网页界面",
-  "version": "0.3.34",
+  "version": "0.3.36",
   "publisher": "Fengze233",
   "icon": "assets/icon.png",
   "license": "MIT",
@@ -260,6 +260,13 @@
             "type": "string"
           },
           "markdownDescription": "%dsh.config.bridgeShortcuts%"
+        },
+        "dsh.proxyPort": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 65535,
+          "markdownDescription": "%dsh.config.proxyPort%"
         },
         "dsh.bridge.workspaceSwitch": {
           "type": "string",

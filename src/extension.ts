@@ -77,6 +77,7 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     openInBrowser: config.openInBrowser,
     externalToken: config.externalToken, // 复用外部已启动实例的访问令牌（dsh.externalToken）
     rememberLaunchToken: config.rememberLaunchToken, // 记住并自动重试最后一次启动令牌（dsh.rememberLaunchToken）
+    proxyPort: config.proxyPort, // 面板代理监听端口（dsh.proxyPort）
     timeoutMs: 3000,
     pollMs: 500,
   };
@@ -523,6 +524,34 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
 
+  /** globalState 键：持久化 DSH localStorage 快照（dsh.forge-viewed.v1.* 键值对） */
+  const storageSyncKey = 'dsh.storageSync';
+  /**
+   * localStorage 持久化存取（用户级 globalState 共享）：
+   * restore.js 在 DSH 页面加载前将快照写入 localStorage，并 hook Storage 变更 →
+   * postMessage → bridge 脚本中继 → 扩展写 globalState（跨端口/跨重启持久化）。
+   * 值为 Record<string, string>，键为 dsh.forge-viewed.v1.* 前缀的原始 localStorage 键。
+   * 容量上限：200 session / 2MB（超出时淘汰最旧的条目）。
+   */
+  const STORAGE_SYNC_MAX_SESSIONS = 200;
+  const STORAGE_SYNC_MAX_BYTES = 2 * 1024 * 1024;
+  const storageSyncStore = {
+    load: (): Record<string, string> => context.globalState.get<Record<string, string>>(storageSyncKey) ?? {},
+    save: async (map: Record<string, string>) => {
+      let current = map;
+      const jsonSize = () => JSON.stringify(current).length;
+      while (Object.keys(current).length > STORAGE_SYNC_MAX_SESSIONS || jsonSize() > STORAGE_SYNC_MAX_BYTES) {
+        const keys = Object.keys(current);
+        if (keys.length === 0) break;
+        const oldest = keys[0];
+        const next: Record<string, string> = {};
+        for (let i = 1; i < keys.length; i++) next[keys[i]] = current[keys[i]];
+        current = next;
+      }
+      await context.globalState.update(storageSyncKey, current);
+    },
+  };
+
   /**
    * 探测出口：接入 detect 级诊断日志（非 dsh 判定时记录 HTTP 状态码/响应体片段/错误信息，
    * 定位真实环境中的探测分类偏差——如 401 认证提示文案变化、代理劫持导致的 down）。
@@ -542,6 +571,7 @@ export function activate(context: vscode.ExtensionContext): void {
     lastTokenStore,
     ownerStore,
     usersStore,
+    storageSnapshotGetter: () => storageSyncStore.load(),
     // 复用窗口「停止服务」遇到「另一窗口启动的共享服务」时的决策对话框（modal 三选一，
     // 强停前再弹一次红色二次确认；仅 dsh.stop 命令路径会触发，deactivate 的 stop() 绝不弹窗）
     askStopReused: async (info) => {
@@ -763,6 +793,26 @@ export function activate(context: vscode.ExtensionContext): void {
     },
     () => {
       void syncWorkspaceOnce(); // 桥接握手成功后触发工作区同步
+    },
+    (key: string, value: string | null) => {
+      // localStorage 持久化同步：restore.js hook 到 dsh.forge-viewed.v1.* 变更 → globalState
+      const PREFIX = 'dsh.forge-viewed.v1.';
+      const MAX_VALUE_LEN = 256 * 1024; // 256 KB
+      if (!key.startsWith(PREFIX)) {
+        void appendLog(`[storageSync] ignored key not matching prefix: ${key.slice(0, 80)}`);
+        return;
+      }
+      if (value !== null && value.length > MAX_VALUE_LEN) {
+        void appendLog(`[storageSync] ignored oversized value for key: ${key.slice(0, 80)} (${value.length} bytes)`);
+        return;
+      }
+      const map = storageSyncStore.load();
+      if (value === null) {
+        delete map[key];
+      } else {
+        map[key] = value;
+      }
+      void storageSyncStore.save(map);
     },
     dshPathBasesGetter, // 文件链接相对路径的 DSH 侧基准：会话 cwd（首选）+ 工作区注册表（兜底）（v0.3.25）
     workspaceSwitchGetter, // 工作区切换路径模式：auto/api/dom 随握手下发 iframe（v0.3.27）

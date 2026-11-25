@@ -35,6 +35,17 @@ export interface DshProxyOptions {
    * 来源为上层持久化的上次会话凭据（dsh 的 Cookie 由机器级持久 secret 签名，跨重启有效）。
    */
   initialCookie?: string;
+  /**
+   * 代理监听端口：>0 固定端口（EADDRINUSE 时自动回退随机端口），0=随机（旧行为）。
+   * 固定端口让 iframe origin 在重连/重启后稳定，保留 localStorage 状态。
+   */
+  proxyPort?: number;
+  /**
+   * 持久化的 localStorage 快照 getter（返回 dsh.forge-viewed.v1.* 键值对）。
+   * 代理在每次生成 restore.js 时调用 getter 取最新快照，
+   * 避免启动时快照被固化导致已删除的标记在 iframe 重载后"复活"。
+   */
+  storageSnapshotGetter?: () => Record<string, string>;
   log?: (line: string) => void;
 }
 
@@ -49,7 +60,13 @@ const STRIP_REQUEST_HEADERS = new Set([
   // Node 的 ClientRequest 会按 content-length（有则）或自身 chunked（无则）重新帧化。
   'transfer-encoding',
   'sec-fetch-site', 'sec-fetch-mode', 'sec-fetch-dest', 'sec-fetch-user',
+  // accept-encoding 剥离：强制上游返回未压缩 HTML，以便代理注入 restore.js 脚本标签。
+  // 代理是 localhost-to-localhost，压缩无网络收益；非 HTML 资源虽可压缩但影响极小。
+  'accept-encoding',
 ]);
+
+/** 代理虚拟路径前缀（/__dsh_vscode/*）：不走上游转发，由代理本地生成 */
+const VIRTUAL_PATH_PREFIX = '/__dsh_vscode/';
 
 /** 不原样回传的响应头（Node 自行管理连接/分块；Set-Cookie 对 webview 无意义且会误导） */
 const STRIP_RESPONSE_HEADERS = new Set([
@@ -101,15 +118,47 @@ export class DshProxy {
     // DSH 前端实时通道（Typert Remote 流）走 WebSocket 升级（/api/remote.mux）：
     // 必须转发 upgrade，否则 Node http server 会直接关闭 socket → 前端「连接异常」。
     server.on('upgrade', (req, socket, head) => void this.forwardUpgrade(req, socket, head));
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', () => {
-        server.removeListener('error', reject);
-        this.server = server;
-        this.port = (server.address() as AddressInfo).port;
-        resolve();
+    const desiredPort = this.opts.proxyPort ?? 0;
+    if (desiredPort > 0) {
+      // 先尝试固定端口；EADDRINUSE 时回退随机端口
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject);
+          server.listen(desiredPort, '127.0.0.1', () => {
+            server.removeListener('error', reject);
+            this.server = server;
+            this.port = (server.address() as AddressInfo).port;
+            resolve();
+          });
+        });
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === 'EADDRINUSE') {
+          this.opts.log?.(`[proxy] 固定端口 ${desiredPort} 已被占用，回退到随机端口`);
+          await new Promise<void>((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(0, '127.0.0.1', () => {
+              server.removeListener('error', reject);
+              this.server = server;
+              this.port = (server.address() as AddressInfo).port;
+              resolve();
+            });
+          });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.removeListener('error', reject);
+          this.server = server;
+          this.port = (server.address() as AddressInfo).port;
+          resolve();
+        });
       });
-    });
+    }
   }
 
   /** 停止：立即断开既有连接（含 keep-alive 与已升级的 WebSocket），避免 close() 挂起等待 */
@@ -117,6 +166,7 @@ export class DshProxy {
     const server = this.server;
     this.server = null;
     this.cookie = null;
+    // 只重置运行态端口，不清配置端口（opts.proxyPort 保留供下次 start 使用）
     this.port = 0;
     for (const s of this.upgradedSockets) s.destroy();
     this.upgradedSockets.clear();
@@ -164,6 +214,11 @@ export class DshProxy {
     if (this.cookie === null) {
       res.writeHead(502);
       res.end('dsh proxy: no session cookie');
+      return;
+    }
+    // 虚拟路径拦截：代理本地生成，不走上游
+    if ((req.url ?? '/').startsWith(VIRTUAL_PATH_PREFIX)) {
+      this.serveVirtualPath(req, res);
       return;
     }
     const makeOptions = (): RequestOptions => ({
@@ -311,6 +366,13 @@ export class DshProxy {
           resolve(false);
           return;
         }
+        const contentType = upRes.headers['content-type'] ?? '';
+        const isHtml = contentType.includes('text/html');
+        const isCompressed = typeof upRes.headers['content-encoding'] === 'string';
+        if (isHtml && !isCompressed && upRes.statusCode !== undefined && upRes.statusCode >= 200 && upRes.statusCode < 300) {
+          this.serveInjectedHtml(res, upRes, resolve);
+          return;
+        }
         if (!res.headersSent) {
           res.writeHead(upRes.statusCode ?? 502, forwardResponseHeaders(upRes.headers));
         }
@@ -331,6 +393,125 @@ export class DshProxy {
       req.on('error', () => upstream.destroy());
       req.pipe(upstream);
     });
+  }
+
+  /**
+   * 缓冲上游 HTML 响应，注入 restore.js 脚本标签后返回给客户端。
+   * 注入点：<head> 标签后插入 <script src="/__dsh_vscode/restore.js"></script>，
+   * 确保脚本在 DSH 自身代码之前执行（document-start 语义）。
+   * 无 <head> 标签或注入失败时静默透传原始 HTML（降级：页面照常加载，仅丢失快照恢复）。
+   */
+  private serveInjectedHtml(
+    res: ServerResponse,
+    upRes: IncomingMessage,
+    resolve: (ok: boolean) => void,
+  ): void {
+    const chunks: Buffer[] = [];
+    upRes.on('data', (c: Buffer) => chunks.push(c));
+    upRes.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const injectTag = '<script src="/__dsh_vscode/restore.js"></script>';
+      const headMatch = /<head[^>]*>/i.exec(raw);
+      let body: string;
+      if (headMatch) {
+        const insertAt = headMatch.index + headMatch[0].length;
+        body = raw.slice(0, insertAt) + injectTag + raw.slice(insertAt);
+      } else {
+        body = raw;
+      }
+      const headers = forwardResponseHeaders(upRes.headers);
+      delete headers['content-length'];
+      headers['content-length'] = String(Buffer.byteLength(body, 'utf8'));
+      try {
+        if (!res.headersSent) {
+          res.writeHead(upRes.statusCode ?? 200, headers);
+        }
+        res.end(body);
+      } catch {
+        res.destroy();
+      }
+      resolve(true);
+    });
+    upRes.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(502);
+        res.end('dsh proxy: upstream html error');
+      } else {
+        res.destroy();
+      }
+      resolve(true);
+    });
+  }
+
+  /** 处理虚拟路径请求（/__dsh_vscode/*）：目前仅 restore.js */
+  private serveVirtualPath(req: IncomingMessage, res: ServerResponse): void {
+    const url = req.url ?? '/';
+    if (url === `${VIRTUAL_PATH_PREFIX}restore.js`) {
+      const js = this.generateRestoreJs();
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': String(Buffer.byteLength(js, 'utf8')),
+      });
+      res.end(js);
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  }
+
+  /**
+   * 生成 restore.js 脚本：在 DSH 页面 document-start 阶段执行——
+   * 1. 将内嵌快照写入 localStorage（dsh.forge-viewed.v1.* 键值对）
+   * 2. Hook Storage.prototype 的 setItem/removeItem/clear
+   * 3. 变更通过 postMessage 回传给外层 webview（bridge 脚本中继到扩展）
+   */
+  private generateRestoreJs(): string {
+    const snapshotJson = JSON.stringify(this.opts.storageSnapshotGetter?.() ?? {});
+    return `(function(){
+try {
+  var snapshot = ${snapshotJson};
+  var PREFIX = 'dsh.forge-viewed.v1.';
+  // Step 1: delete stale keys not in snapshot (prevent deleted marks from "resurrecting")
+  for (var i = localStorage.length - 1; i >= 0; i--) {
+    var ek = localStorage.key(i);
+    if (ek && ek.startsWith(PREFIX) && !Object.prototype.hasOwnProperty.call(snapshot, ek)) {
+      try { localStorage.removeItem(ek); } catch(e) {}
+    }
+  }
+  // Step 2: write snapshot keys
+  for (var k in snapshot) {
+    if (Object.prototype.hasOwnProperty.call(snapshot, k) && k.startsWith(PREFIX)) {
+      try { localStorage.setItem(k, snapshot[k]); } catch(e) {}
+    }
+  }
+  var origSet = Storage.prototype.setItem;
+  var origRemove = Storage.prototype.removeItem;
+  var origClear = Storage.prototype.clear;
+  function sync(key, value) {
+    if (typeof key === 'string' && key.startsWith(PREFIX)) {
+      try { window.parent.postMessage({ kind: 'storageSync', key: key, value: value }, '*'); } catch(e) {}
+    }
+  }
+  Storage.prototype.setItem = function(key, value) {
+    origSet.call(this, key, value);
+    sync(key, String(value));
+  };
+  Storage.prototype.removeItem = function(key) {
+    origRemove.call(this, key);
+    sync(key, null);
+  };
+  Storage.prototype.clear = function() {
+    var keys = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.startsWith(PREFIX)) keys.push(k);
+    }
+    origClear.call(this);
+    for (var j = 0; j < keys.length; j++) sync(keys[j], null);
+  };
+} catch(e) {}
+})();`;
   }
 }
 
@@ -373,6 +554,6 @@ export interface DshProxyLike {
 
 /** 默认代理工厂（管理器未注入时使用；把扩展日志接到代理日志） */
 export function createDefaultProxyFactory(log: (line: string) => void) {
-  return (opts: { target: DshProxyTarget; token: string; initialCookie?: string }): DshProxyLike =>
+  return (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string> }): DshProxyLike =>
     new DshProxy({ ...opts, log });
 }
