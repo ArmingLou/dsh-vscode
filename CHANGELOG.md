@@ -1,3 +1,9 @@
+## [99.0.5] - 2026-12-09
+
+### 新增
+
+- **连接 DSH 成功后自动折叠左侧边栏**：`bridgeAck(ok)` 后扩展宿主下发 `bridgeCollapseSidebar` → 父页中转（`html.ts` 下行转发）→ 页面侧桥接（`client.js`）轮询折叠按钮并点击。幂等判定在 `core.js shouldCollapseSidebarButton`（纯函数）：`aria-expanded` 优先（DSH 未来补上即自动生效），否则按 `aria-label` 语义（「收起/collapse」→ 当前展开 → 点击；「打开/open」→ 已折叠 → 不点；语义不明 → 不点，宁可不折叠也不误展开）。选择器只用稳定属性（`[data-sidebar-toggle]` → `[aria-keyshortcuts="Alt+Meta+B"]` → `[aria-label="收起侧边栏"]`），不依赖 hash class。SPA 渲染等待：100ms × 30 轮（约 3s）超时静默放弃；一次性守卫防重复消息/重渲染反复折腾；未握手（`bridgeToken` 为空）时禁用。`BRIDGE_VERSION` 与 `bridge-client/package.json` 同步 bump 至 99.0.5。
+
 ## [99.0.4] - 2026-11-25
 
 ### 修复

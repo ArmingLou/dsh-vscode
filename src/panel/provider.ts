@@ -212,6 +212,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         this.onBridgeAck?.(msg.ok, msg.version);
         if (msg.ok) {
           try { this.onSyncWorkspace?.(); } catch { /* sync failure must not break handshake flow */ }
+          // v99.0.5：连接成功后自动折叠 DSH 页面左侧边栏（下行指令；页面侧幂等判定后才点击）
+          void this.view?.webview.postMessage({ type: 'bridgeCollapseSidebar' });
         }
         break;
       case 'bridgeCaps':

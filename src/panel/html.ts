@@ -177,6 +177,11 @@ if (iframeEl) {
       iframeEl.contentWindow.postMessage({ kind: 'bridgeSyncWorkspace', workspaceId: d.workspaceId, workspacePath: d.workspacePath }, iframeSrc);
       return;
     }
+    // 连接成功后自动折叠侧边栏（v99.0.5）：扩展宿主在 bridgeAck(ok) 后下发，转发给 iframe（页面侧幂等判定后才点击）
+    if (d && d.type === 'bridgeCollapseSidebar') {
+      iframeEl.contentWindow.postMessage({ kind: 'bridgeCollapseSidebar' }, iframeSrc);
+      return;
+    }
     // —— 上行：iframe 发来的消息，origin + source 双重校验 ——
     if (e.origin !== ALLOWED_ORIGIN || e.source !== iframeEl.contentWindow) return;
     // 握手回执：统一形状 { kind:'bridgeAck', ok }（不带 token 字段），只读 ok

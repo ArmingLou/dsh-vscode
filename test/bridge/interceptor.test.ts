@@ -1808,3 +1808,130 @@ test('v0.3.26 改动行误拦面：header/折叠按钮、侧栏 review tab、hov
     rmSync(b.outDir, { recursive: true, force: true });
   }
 });
+
+// ————— 连接成功后自动折叠左侧边栏（v99.0.5）—————
+// 触发链路：扩展宿主 bridgeAck(ok) → 父页中转 → 页面侧 onParentMessage 的
+// bridgeCollapseSidebar 分支 → 100ms 轮询找按钮 → shouldCollapseSidebarButton 幂等判定 → 点击。
+
+/** 构造侧边栏折叠按钮桩：记录点击次数，aria 属性可控（模拟展开/折叠两态） */
+function mkSidebarToggle(attrs: Record<string, string>) {
+  const state = { clicks: 0 };
+  const btn = {
+    getAttribute(name: string) { return attrs[name] ?? null; },
+    click() { state.clicks += 1; },
+  };
+  return { btn, state };
+}
+
+/** 把折叠按钮挂到沙箱 document.querySelector（只响应三个真实选择器；原桩缺失时安全返回 null） */
+function attachSidebarToggle(b: any, btn: any) {
+  const SELECTORS = ['[data-sidebar-toggle]', '[aria-keyshortcuts="Alt+Meta+B"]', '[aria-label="收起侧边栏"]'];
+  const origQuery = b.document.querySelector;
+  b.document.querySelector = (sel: string) =>
+    SELECTORS.includes(sel) ? btn : typeof origQuery === 'function' ? origQuery(sel) : null;
+}
+
+test('折叠侧边栏：展开态（aria-label=收起侧边栏）→ 恰好点击一次', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok' });
+    const { btn, state } = mkSidebarToggle({ 'aria-label': '收起侧边栏', 'aria-keyshortcuts': 'Alt+Meta+B' });
+    attachSidebarToggle(b, btn);
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    await new Promise((r) => setTimeout(r, 250)); // 等 setInterval 轮询命中
+    assert.equal(state.clicks, 1, '展开态应且仅点击一次');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('折叠侧边栏：已折叠（aria-label=打开侧边栏）→ 不点击（幂等，防 toggle 误展开）', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok' });
+    const { btn, state } = mkSidebarToggle({ 'aria-label': '打开侧边栏' });
+    attachSidebarToggle(b, btn);
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(state.clicks, 0, '已折叠态不得点击（点了会重新展开）');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('折叠侧边栏：重复下行消息只处理一轮（一次性守卫）', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok' });
+    const { btn, state } = mkSidebarToggle({ 'aria-label': '收起侧边栏' });
+    attachSidebarToggle(b, btn);
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(state.clicks, 1, '重复消息不得重复点击（toggle 双击会横跳回展开）');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('折叠侧边栏：未握手（bridgeToken 空）时下行指令整体禁用', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply(); // 不发 bridgeHello：bridgeToken 为空
+    const { btn, state } = mkSidebarToggle({ 'aria-label': '收起侧边栏' });
+    attachSidebarToggle(b, btn);
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(state.clicks, 0, '未握手时不得点击');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('折叠侧边栏：按钮延迟渲染 → 轮询等待（SPA 等渲染），出现后仍点击', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok' });
+    const { btn, state } = mkSidebarToggle({ 'aria-label': '收起侧边栏' });
+    // 前 250ms 对三个折叠选择器一律返回 null（模拟按钮尚未渲染），之后出现
+    const SELECTORS = ['[data-sidebar-toggle]', '[aria-keyshortcuts="Alt+Meta+B"]', '[aria-label="收起侧边栏"]'];
+    const start = Date.now();
+    const origQuery = b.document.querySelector;
+    b.document.querySelector = (sel: string) => {
+      if (!SELECTORS.includes(sel)) return typeof origQuery === 'function' ? origQuery(sel) : null;
+      return Date.now() - start >= 250 ? btn : null;
+    };
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    await new Promise((r) => setTimeout(r, 450)); // 100ms×3 轮以上
+    assert.equal(state.clicks, 1, '延迟出现的按钮应被轮询捕获并点击');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});
+
+test('折叠侧边栏：aria-expanded=true 优先于 label 语义（DSH 未来补属性即自动生效）', async () => {
+  const fakeRealFetch = async (_input: unknown, _init: any) => jsonResponse(ACCEPT_BODY);
+  const b = loadBridge({ fetch: fakeRealFetch });
+  try {
+    b.apply();
+    b.emitWin('message', { kind: 'bridgeHello', token: 'tok' });
+    // label 是打开语义但 aria-expanded=true（状态矛盾时以 aria-expanded 为准）
+    const { btn, state } = mkSidebarToggle({ 'aria-expanded': 'true', 'aria-label': '打开侧边栏' });
+    attachSidebarToggle(b, btn);
+    b.emitWin('message', { kind: 'bridgeCollapseSidebar' });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(state.clicks, 1, 'aria-expanded=true 应判定为展开态并点击');
+  } finally {
+    rmSync(b.outDir, { recursive: true, force: true });
+  }
+});

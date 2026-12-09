@@ -1045,3 +1045,37 @@ export async function rewriteRpcId(response, rpcId) {
   });
 }
 
+// ————— 连接成功后自动折叠左侧边栏（v99.0.5）—————
+// DSH 侧边栏折叠按钮（dsh-client-ui-sidebar SidebarRoot.tsx）是 toggle：
+//   展开态 → aria-label = t('toggle.collapse')（zh「收起侧边栏」/ en "Collapse sidebar"）
+//   折叠态 → aria-label = t('toggle.open')（zh「打开侧边栏」/ en "Open sidebar"）
+// 截至 dsh 0.2.3-alpha.4 无 aria-expanded 属性，幂等判定只能靠 label 语义。
+// 按钮结构上绝不依赖 hash class（CSS Modules 前缀随构建变化，历史教训见 0.3.23）。
+
+/** 各语言「收起」关键词（aria-label 命中任一 → 当前展开态，应点击）。来源：dsh-client-ui-sidebar locales.ts 'toggle.collapse'。 */
+const SIDEBAR_COLLAPSE_HINTS = ['收起', 'collapse', '折りたたむ', 'contraer', 'réduire', 'einklappen', 'свернуть', 'recolher'];
+
+/** 各语言「打开」关键词（命中任一 → 已折叠态，不点）。来源：locales.ts 'toggle.open'。 */
+const SIDEBAR_OPEN_HINTS = ['打开', '開く', 'open', 'abrir', 'ouvrir', 'öffnen', 'открыть'];
+
+/**
+ * 判定侧边栏折叠按钮当前是否应被点击（连接成功后自动折叠的幂等判定）。
+ * info 来自按钮属性，均可能缺失：{ ariaExpanded?: string|null, ariaLabel?: string|null }。
+ * 返回 true 仅当按钮处于「展开态」（点击会折叠它）；false = 已折叠或语义不明。
+ * 规则：
+ *  ① aria-expanded 存在时优先（DSH 未来若补上该属性即自动生效）："true" → true，其余 → false；
+ *  ② 否则看 aria-label（大小写不敏感）：含收起关键词且不含打开关键词 → true；
+ *  ③ label 缺失 / 新语言文案不在关键词表 / 收起打开同时命中 → 一律 false
+ *    （宁可不折叠，也不误展开——toggle 点错方向的代价是侧边栏反而被展开）。
+ */
+export function shouldCollapseSidebarButton(info) {
+  if (!info || typeof info !== 'object') return false;
+  const expanded = info.ariaExpanded == null ? '' : String(info.ariaExpanded);
+  if (expanded !== '') return expanded === 'true';
+  const label = typeof info.ariaLabel === 'string' ? info.ariaLabel.toLowerCase() : '';
+  if (label === '') return false;
+  const isCollapse = SIDEBAR_COLLAPSE_HINTS.some((k) => label.includes(k.toLowerCase()));
+  const isOpen = SIDEBAR_OPEN_HINTS.some((k) => label.includes(k.toLowerCase()));
+  return isCollapse && !isOpen;
+}
+

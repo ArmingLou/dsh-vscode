@@ -290,3 +290,19 @@ export function pickWorkspaceMenuItem(
   path: string,
 ): { index: number; text: string } | null;
 
+
+// —— 连接成功后自动折叠左侧边栏（v99.0.5）——
+
+/** 侧边栏折叠按钮的当前属性快照（均可缺失） */
+export interface SidebarToggleInfo {
+  /** 优先判定：存在且为 "true" 视为展开态 */
+  ariaExpanded?: string | null;
+  /** 回退判定：按各语言 toggle.collapse / toggle.open 文案语义判断 */
+  ariaLabel?: string | null;
+}
+
+/**
+ * 判定侧边栏折叠按钮当前是否应被点击（幂等判定，纯函数）。
+ * @returns true 仅当按钮处于「展开态」（点击会折叠）；已折叠或语义不明返回 false
+ */
+export function shouldCollapseSidebarButton(info: SidebarToggleInfo | null | undefined): boolean;

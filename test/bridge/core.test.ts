@@ -36,6 +36,7 @@ import {
   buildWorkspaceMatchTargets,
   pickWorkspaceMenuItem,
   buildWorkspaceSwitchResultMessage,
+  shouldCollapseSidebarButton,
 } from '../../bridge-client/lib/core.js';
 
 test('isAllowedExternalUrl 仅放行 http/https', () => {
@@ -676,4 +677,44 @@ test('isStaleBridgeVersion：版本不一致判定', () => {
   assert.equal(isStaleBridgeVersion('99.0.3', null), false);
   // 双空 → false
   assert.equal(isStaleBridgeVersion(undefined, undefined), false);
+});
+
+// ————— 连接成功后自动折叠左侧边栏（v99.0.5）—————
+
+test('shouldCollapseSidebarButton：aria-expanded 优先判定', () => {
+  // 存在 aria-expanded 时 label 语义不再参与（DSH 未来补上该属性即自动生效）
+  assert.equal(shouldCollapseSidebarButton({ ariaExpanded: 'true', ariaLabel: '打开侧边栏' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaExpanded: 'false', ariaLabel: '收起侧边栏' }), false);
+  // 空串视为缺失 → 落到 label 语义
+  assert.equal(shouldCollapseSidebarButton({ ariaExpanded: '', ariaLabel: '收起侧边栏' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaExpanded: null, ariaLabel: '收起侧边栏' }), true);
+});
+
+test('shouldCollapseSidebarButton：按各语言 label 语义判定展开/折叠', () => {
+  // 收起语义（当前展开）→ 应点击；覆盖 dsh-client-ui-sidebar locales.ts 'toggle.collapse' 各语言
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: '收起侧边栏' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Collapse sidebar' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'サイドバーを折りたたむ' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Contraer barra lateral' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Réduire la barre latérale' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Seitenleiste einklappen' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Свернуть боковую панель' }), true);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Réduire la barre latérale'.toUpperCase() }), true); // 大小写不敏感
+  // 打开语义（已折叠）→ 不点；'toggle.open' 各语言
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: '打开侧边栏' }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Open sidebar' }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'サイドバーを開く' }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Abrir barra lateral' }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Seitenleiste öffnen' }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'Открыть боковую панель' }), false);
+});
+
+test('shouldCollapseSidebarButton：语义不明或缺参一律不点（保守取向，防 toggle 误展开）', () => {
+  // label 缺失 / 未知语言文案 / 空串 → false
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: '' }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: null }), false);
+  assert.equal(shouldCollapseSidebarButton({ ariaLabel: 'UNKNOWN_LOCALE_TEXT' }), false);
+  assert.equal(shouldCollapseSidebarButton({}), false);
+  assert.equal(shouldCollapseSidebarButton(null), false);
+  assert.equal(shouldCollapseSidebarButton(undefined), false);
 });

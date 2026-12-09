@@ -408,7 +408,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "99.0.4";
+    const BRIDGE_VERSION = "99.0.5";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -1149,6 +1149,40 @@ window.__ModuleLoader__.load({
       showMenuAt(e.clientX, e.clientY);
     }
 
+    // —— 连接成功后自动折叠 DSH 左侧边栏（v99.0.5）——
+    // 触发：扩展宿主在 bridgeAck(ok) 后经父页中转下行 { kind: 'bridgeCollapseSidebar' }。
+    // 按钮：DSH 侧边栏折叠 toggle（[data-sidebar-toggle]，aria-label 随状态在
+    // 「收起侧边栏」/「打开侧边栏」间切换，无 aria-expanded）。点击与否的判定在
+    // core.js 的 shouldCollapseSidebarButton（纯函数，单测覆盖）：只在「展开态」才点，
+    // 已折叠或语义不明（新语言/文案变更）一律不点，杜绝 toggle 误展开或反复横跳。
+    // 等渲染：SPA，bridgeAck 时按钮可能尚未渲染——100ms × 30 轮轮询（约 3s），
+    // 找到即判定并结束；超时/异常一律静默放弃，绝不影响其他功能。
+    let sidebarCollapseRequested = false; // 一次性守卫：一次连接生命周期内只折叠一轮（重复消息/重渲染不折腾）
+    function collapseSidebarIfExpanded() {
+      let tries = 0;
+      const timer = setInterval(() => {
+        tries += 1;
+        try {
+          // 选择器：官方稳定属性优先；aria-keyshortcuts 与 zh 文案兜底（禁 hash class）
+          const btn = document.querySelector('[data-sidebar-toggle]') ||
+            document.querySelector('[aria-keyshortcuts="Alt+Meta+B"]') ||
+            document.querySelector('[aria-label="收起侧边栏"]');
+          if (btn) {
+            clearInterval(timer);
+            if (shouldCollapseSidebarButton({
+              ariaExpanded: btn.getAttribute("aria-expanded"),
+              ariaLabel: btn.getAttribute("aria-label"),
+            })) {
+              btn.click();
+              console.log("[dsh-vscode-bridge] 已自动折叠侧边栏");
+            }
+            return;
+          }
+          if (tries >= 30) clearInterval(timer); // 约 3s 上限，超时静默放弃
+        } catch { clearInterval(timer); }
+      }, 100);
+    }
+
     // —— 接收父页面消息：握手 + 剪贴板回执 ——
     function onParentMessage(e) {
       const d = e.data;
@@ -1206,6 +1240,15 @@ window.__ModuleLoader__.load({
         // 记录补切现场（§2.5）：apply 就绪时据此判断是否补一次 API
         pendingWorkspaceId = bridgeWorkspaceId;
         void activateWorkspace();
+        return;
+      }
+      // 连接成功后自动折叠侧边栏（v99.0.5）：扩展宿主在 bridgeAck(ok) 后下发。
+      // 一次性守卫防重复消息反复折腾；未握手（bridgeToken 为空）时整体禁用（与总闸一致）。
+      if (d.kind === "bridgeCollapseSidebar") {
+        if (bridgeToken === "") return;
+        if (sidebarCollapseRequested) return;
+        sidebarCollapseRequested = true;
+        try { collapseSidebarIfExpanded(); } catch { /* 静默失败，绝不影响其他功能 */ }
         return;
       }
     }
