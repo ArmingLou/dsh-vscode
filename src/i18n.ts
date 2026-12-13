@@ -91,6 +91,12 @@ const messages = {
     'bridge.uninstallFailed': 'Failed to uninstall DSH bridge: {message}',
     'bridge.workspaceSyncFailed':
       'Could not register this VS Code workspace folder with DSH: {message}. New sessions may open in the wrong workspace — check the DSH log (command "DSH: Show Logs").',
+    'bridge.staleVersion':
+      'The DSH service at {authority} is running an older bridge (v{actual}), while this extension bundles v{expected}. Restart the DSH service and reload the window for the new bridge to take effect.',
+    'bridge.staleVersionExternal':
+      'The DSH service at {authority} is running an older bridge (v{actual}), while this extension bundles v{expected}. Since this service was started externally, please restart it manually, then reload the VS Code window.',
+    'bridge.staleRestart': 'Restart Service',
+    'bridge.staleViewLogs': 'View Logs',
   },
   zh: {
     'panel.loading': '正在启动 DSH 服务…',
@@ -171,6 +177,12 @@ const messages = {
     'bridge.uninstallFailed': '卸载 DSH 桥接失败：{message}',
     'bridge.workspaceSyncFailed':
       '无法把本 VS Code 工作区注册到 DSH：{message}。新会话可能开在错误的工作区，详见 DSH 日志（命令「DSH: 显示日志」）。',
+    'bridge.staleVersion':
+      'DSH 服务（{authority}）仍在运行旧版桥接（v{actual}），而本扩展已内置 v{expected}。请重启该 DSH 服务后重新加载窗口，新桥接才会生效。',
+    'bridge.staleVersionExternal':
+      'DSH 服务（{authority}）仍在运行旧版桥接（v{actual}），而本扩展已内置 v{expected}。该服务由外部启动，请手动重启后再重新加载 VS Code 窗口。',
+    'bridge.staleRestart': '重启服务',
+    'bridge.staleViewLogs': '查看日志',
   },
 } as const;
 

@@ -17,6 +17,14 @@ const DSH_MARKER = '__DSH_BOOT__';
 const DSH_AUTH_REQUIRED_MARKER = 'dsh web authentication required';
 
 /**
+ * dsh 未认证 401 HTML 登录页的稳定识别特征（新版 dsh ≥0.2 无令牌访问首页返回 SPA 风格 HTML）：
+ * - 'Connect to this Host'：dsh 认证页标题（dsh-client-connection 源码硬编码）
+ * - '--dsw-'：dsh web 设计系统 CSS 变量前缀（dsw = dsh web），不会出现在其他服务中
+ * 任一命中即判定为 dsh-unauthenticated。
+ */
+const DSH_HTML_AUTH_MARKERS = ['Connect to this Host', '--dsw-'];
+
+/**
  * 新版 dsh 的令牌交换响应特征：GET /?token=X → 303 重定向到干净首页 + Set-Cookie 会话。
  * 该 303 只在令牌有效时发出（令牌是 32 字节随机数，只有 dsh 自己校验），
  * 因此「303 重定向到干净首页 + dsh-auth-* Cookie」即证明端口上是 dsh 且令牌有效。
@@ -112,6 +120,12 @@ export async function probeService(
         if (body.includes(DSH_AUTH_REQUIRED_MARKER)) {
           log?.(
             `[probe] ${host}:${port} → dsh-unauthenticated（HTTP 401${authToken ? '，携带的令牌无效或已过期' : ''}，响应体片段：${snippet(body)}）`,
+          );
+          return 'dsh-unauthenticated';
+        }
+        if (DSH_HTML_AUTH_MARKERS.some((m) => body.includes(m))) {
+          log?.(
+            `[probe] ${host}:${port} → dsh-unauthenticated（HTTP 401，响应体为 dsh HTML 认证页，片段：${snippet(body)}）`,
           );
           return 'dsh-unauthenticated';
         }

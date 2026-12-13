@@ -41,6 +41,12 @@ export interface RawDshConfig {
    * dom（强制 DOM 回退，排障用）。
    */
   workspaceSwitch?: string;
+  /**
+   * 面板代理监听端口（dsh.proxyPort）：
+   * 固定端口让 iframe origin 在重连后稳定，保留 localStorage（如「已审阅」标记）；
+   * 设为 0 表示每次随机（旧行为）。非法值回落 47880（远离 dsh 端口自动 +1..+50 的候选区间）。
+   */
+  proxyPort?: number;
 }
 
 /** 规范化后的配置（均有合法默认值） */
@@ -72,6 +78,8 @@ export interface DshConfig {
   rememberLaunchToken: boolean;
   /** 工作区自动切换路径（auto/api/dom，已校验） */
   workspaceSwitch: 'auto' | 'api' | 'dom';
+  /** 面板代理监听端口（0=随机，>0=固定；已校验为 0..65535 整数） */
+  proxyPort: number;
 }
 
 /**
@@ -109,6 +117,7 @@ export const DEFAULTS: DshConfig = {
   externalToken: '',
   rememberLaunchToken: true,
   workspaceSwitch: 'auto',
+  proxyPort: 0,
 };
 
 /**
@@ -231,11 +240,21 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
     workspaceSwitch = raw.workspaceSwitch;
   }
 
+  let proxyPort: number;
+  if (raw.proxyPort === undefined) {
+    proxyPort = DEFAULTS.proxyPort;
+  } else if (typeof raw.proxyPort !== 'number' || !Number.isInteger(raw.proxyPort) || raw.proxyPort < 0 || raw.proxyPort > 65535) {
+    errors.push(`dsh.proxyPort must be an integer in 0..65535, got ${JSON.stringify(raw.proxyPort)}`);
+    proxyPort = DEFAULTS.proxyPort;
+  } else {
+    proxyPort = raw.proxyPort;
+  }
+
   return {
     config: {
       host, port, autoStart, stopOnExit, extraArgs, bridgeEnabled, workspaceRootIndex,
       silenceWarning, executablePath, openInBrowser, remoteEnabled, imageFallback, shortcuts,
-      externalToken, rememberLaunchToken, workspaceSwitch,
+      externalToken, rememberLaunchToken, workspaceSwitch, proxyPort,
     },
     errors,
   };
@@ -261,5 +280,6 @@ export function readConfig(): { config: DshConfig; errors: string[] } {
     externalToken: ws.get<string>('externalToken'),
     rememberLaunchToken: ws.get<boolean>('rememberLaunchToken'),
     workspaceSwitch: ws.get<string>('bridge.workspaceSwitch'),
+    proxyPort: ws.get<number>('proxyPort'),
   });
 }

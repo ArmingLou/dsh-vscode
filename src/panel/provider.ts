@@ -69,6 +69,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
     private shortcuts: () => Record<string, string> = () => ({}),
     private onBridgeRetry?: () => void,
     private onSyncWorkspace?: () => void,
+    private onStorageSync?: (key: string, value: string | null) => void,
     private dshPathBases: () => { sessionCwds: readonly string[]; workspacePaths: readonly string[] } =
       () => ({ sessionCwds: [], workspacePaths: [] }),
     private workspaceSwitch: () => 'auto' | 'api' | 'dom' = () => 'auto',
@@ -211,6 +212,8 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
         this.onBridgeAck?.(msg.ok, msg.version);
         if (msg.ok) {
           try { this.onSyncWorkspace?.(); } catch { /* sync failure must not break handshake flow */ }
+          // v99.0.5：连接成功后自动折叠 DSH 页面左侧边栏（下行指令；页面侧幂等判定后才点击）
+          void this.view?.webview.postMessage({ type: 'bridgeCollapseSidebar' });
         }
         break;
       case 'bridgeCaps':
@@ -224,6 +227,11 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
           `[dsh] workspace switch result: via=${msg.via} workspaceId=${msg.workspaceId} ok=${String(msg.ok)}` +
           `${msg.reason ? ` reason=${msg.reason}` : ''}${msg.error ? ` error=${msg.error}` : ''}`,
         );
+        break;
+      case 'bridgeStorageSync':
+        // localStorage 持久化同步：iframe 内 restore.js hook 到 dsh.forge-viewed.v1.* 变更 →
+        // postMessage → bridge 脚本中继 → 扩展写 globalState（跨端口/跨重启持久化）
+        this.onStorageSync?.(msg.key, msg.value);
         break;
       case 'reloadPage':
         // 页面加载异常提示条「重新加载页面」：重渲染 = iframe 重载（DSH 页面重新引导并再次握手）

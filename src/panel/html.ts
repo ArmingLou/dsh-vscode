@@ -28,6 +28,7 @@ export type PanelMessage =
   | { type: 'bridgeShortcut'; combo: string; key?: string; code?: string }
   | { type: 'bridgeCaps'; caps: string[] }
   | { type: 'bridgeWorkspaceSwitchResult'; workspaceId: string; via: 'api' | 'dom' | 'none'; ok?: boolean; reason?: string; error?: string }
+  | { type: 'bridgeStorageSync'; key: string; value: string | null }
   | { type: 'reloadPage' }
   | { type: 'retryBridgeInstall' };
 
@@ -176,6 +177,11 @@ if (iframeEl) {
       iframeEl.contentWindow.postMessage({ kind: 'bridgeSyncWorkspace', workspaceId: d.workspaceId, workspacePath: d.workspacePath }, iframeSrc);
       return;
     }
+    // 连接成功后自动折叠侧边栏（v99.0.5）：扩展宿主在 bridgeAck(ok) 后下发，转发给 iframe（页面侧幂等判定后才点击）
+    if (d && d.type === 'bridgeCollapseSidebar') {
+      iframeEl.contentWindow.postMessage({ kind: 'bridgeCollapseSidebar' }, iframeSrc);
+      return;
+    }
     // —— 上行：iframe 发来的消息，origin + source 双重校验 ——
     if (e.origin !== ALLOWED_ORIGIN || e.source !== iframeEl.contentWindow) return;
     // 握手回执：统一形状 { kind:'bridgeAck', ok }（不带 token 字段），只读 ok
@@ -251,6 +257,16 @@ if (iframeEl) {
         ok: d.ok,
         ...(typeof d.reason === 'string' ? { reason: d.reason } : {}),
         ...(typeof d.error === 'string' ? { error: d.error } : {}),
+      });
+      return;
+    }
+    // localStorage 持久化同步：iframe 内 restore.js hook 到 dsh.forge-viewed.v1.* 键变更 →
+    // postMessage 到外层 → 扩展写 globalState（跨端口/跨重启持久化）
+    if (d && d.kind === 'storageSync' && typeof d.key === 'string' && e.source === iframeEl.contentWindow) {
+      vscode.postMessage({
+        type: 'bridgeStorageSync',
+        key: d.key,
+        value: typeof d.value === 'string' ? d.value : null,
       });
       return;
     }

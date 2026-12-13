@@ -286,6 +286,126 @@ test('stop() 后端口关闭', async () => {
   await dsh.close();
 });
 
+test('HTML 注入：text/html 首页被注入 restore.js script 标签', async () => {
+  const dsh = await serveFakeDsh();
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const res = await fetch(proxy.url, { redirect: 'manual' });
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(body.includes('<script src="/__dsh_vscode/restore.js"></script>'), 'HTML 首页应包含 restore.js 注入标签');
+    assert.ok(body.includes('__DSH_BOOT__'), '原始 DSH 内容应保留');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('虚拟路径：/__dsh_vscode/restore.js 返回 JS（含快照写入逻辑）', async () => {
+  const dsh = await serveFakeDsh();
+  const snapshot: Record<string, string> = { 'dsh.forge-viewed.v1.abc': 'true' };
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token, storageSnapshotGetter: () => snapshot });
+  try {
+    await proxy.start();
+    const proxyPort = new URL(proxy.url).port;
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/__dsh_vscode/restore.js`);
+    assert.equal(res.status, 200);
+    assert.ok(res.headers.get('content-type')?.includes('application/javascript'), '应为 JS MIME 类型');
+    const body = await res.text();
+    assert.ok(body.includes('dsh.forge-viewed.v1.'), '应包含 localStorage 键前缀');
+    assert.ok(body.includes('dsh.forge-viewed.v1.abc'), '应包含快照中的键');
+    assert.ok(body.includes('storageSync'), '应包含 postMessage storageSync 逻辑');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('虚拟路径：未知路径返回 404', async () => {
+  const dsh = await serveFakeDsh();
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const proxyPort = new URL(proxy.url).port;
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/__dsh_vscode/nonexistent.js`);
+    assert.equal(res.status, 404);
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('无 storageSnapshotGetter 时 restore.js 生成空快照（IIFE 不写入任何键）', async () => {
+  const dsh = await serveFakeDsh();
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const proxyPort = new URL(proxy.url).port;
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/__dsh_vscode/restore.js`);
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(body.includes('snapshot = {}'), '无快照时 IIFE 内 snapshot 应为空对象');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('restore.js 包含过期键清理逻辑（删除不在快照中的 dsh.forge-viewed.v1.* 键）', async () => {
+  const dsh = await serveFakeDsh();
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token, storageSnapshotGetter: () => ({ 'dsh.forge-viewed.v1.kept': '1' }) });
+  try {
+    await proxy.start();
+    const proxyPort = new URL(proxy.url).port;
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/__dsh_vscode/restore.js`);
+    const body = await res.text();
+    assert.ok(body.includes('removeItem'), '应包含清理过期键的 removeItem 调用');
+    assert.ok(body.includes('!Object.prototype.hasOwnProperty.call(snapshot, ek)'), '应检查键不在快照中才删除');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('storageSnapshotGetter 每次请求取最新快照（getter 动态更新）', async () => {
+  const dsh = await serveFakeDsh();
+  let counter = 0;
+  const getter = () => ({ ['dsh.forge-viewed.v1.key' + counter]: 'val' });
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token, storageSnapshotGetter: getter });
+  try {
+    await proxy.start();
+    const proxyPort = new URL(proxy.url).port;
+    const res1 = await fetch(`http://127.0.0.1:${proxyPort}/__dsh_vscode/restore.js`);
+    const body1 = await res1.text();
+    assert.ok(body1.includes('dsh.forge-viewed.v1.key0'), '第一次请求应包含 key0');
+    counter = 1;
+    const res2 = await fetch(`http://127.0.0.1:${proxyPort}/__dsh_vscode/restore.js`);
+    const body2 = await res2.text();
+    assert.ok(body2.includes('dsh.forge-viewed.v1.key1'), '第二次请求应包含 key1（getter 动态更新）');
+    assert.ok(!body2.includes('dsh.forge-viewed.v1.key0'), '第二次请求不应包含旧 key0');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('非 HTML 响应不注入（JSON API 响应透传）', async () => {
+  const dsh = await serveFakeDsh();
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const res = await fetch(proxy.url + 'api/rpc', { method: 'POST', body: '{}' });
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(!body.includes('__dsh_vscode'), 'JSON 响应不应被注入');
+    assert.deepEqual(JSON.parse(body), { ok: true });
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
 test('WebSocket 升级转发：无 Cookie 客户端经代理握手成功并收发帧（DSH 实时通道场景）', async () => {
   const dsh = await serveFakeDsh();
   attachWsEcho(dsh.server, dsh);

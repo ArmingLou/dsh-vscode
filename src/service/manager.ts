@@ -55,6 +55,12 @@ export interface ManagerOptions {
    * 缺省（undefined）视为启用；显式 false 时不写、不读，并清除该 host:port 的既有记录。
    */
   rememberLaunchToken?: boolean;
+  /**
+   * 面板代理监听端口（dsh.proxyPort）：
+   * >0 固定端口（EADDRINUSE 时自动回退随机），0=随机（旧行为）。
+   * 固定端口让 iframe origin 稳定，重连后保留 localStorage 状态。
+   */
+  proxyPort?: number;
 }
 
 /**
@@ -170,6 +176,12 @@ export interface ManagerDeps {
    */
   externalProcess?: { isAlive(pid: number): boolean; stop(pid: number): Promise<void> };
   /**
+   * localStorage 持久化快照 getter（返回 dsh.forge-viewed.v1.* 键值对）。
+   * 代理启动时读取快照，内嵌到 restore.js 脚本中，在 DSH 页面加载前写入 localStorage。
+   * 未注入时代理不注入 restore.js（旧行为）。
+   */
+  storageSnapshotGetter?: () => Record<string, string>;
+  /**
    * 「复用窗口停止共享服务」的决策回调（复用窗口点 Stop Service、目标服务存在存活 owner
    * 记录时调用；modal 弹窗与强停前二次确认在扩展层实现，返回最终决策）。
    * 未注入时维持旧行为：直接脱钩（不弹窗、不 kill）。
@@ -193,7 +205,7 @@ export interface ManagerDeps {
    * 新版 dsh 的 SameSite=Strict 会话 Cookie 在 VS Code webview（跨站子框架）中无法回传，
    * 面板必须经扩展宿主代理访问；旧版 dsh 无令牌时不需要代理。
    */
-  proxyFactory?: (opts: { target: DshProxyTarget; token: string; initialCookie?: string }) => DshProxyLike;
+  proxyFactory?: (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string> }) => DshProxyLike;
 }
 
 /**
@@ -1769,6 +1781,8 @@ export class ServiceManager {
           token: token ?? '',
           // 预置 Cookie 仅用于无令牌的复用场景；有令牌时必须走令牌交换
           initialCookie: token ? undefined : cookie ?? undefined,
+          proxyPort: this.opts.proxyPort ?? 0,
+          storageSnapshotGetter: this.deps.storageSnapshotGetter,
         });
         await proxy.start();
         this.proxy = proxy;

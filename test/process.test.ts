@@ -18,6 +18,7 @@ import {
   isProcessAlive,
   stopExternalProcess,
   stdioGuardEnv,
+  withUtf8Locale,
   type ChildProcessLike,
   type SpawnFn,
 } from '../src/service/process';
@@ -648,4 +649,36 @@ test('stdio 存活兜底：启动 dsh 的环境注入 NODE_OPTIONS=--require <sh
   assert.ok(merged.NODE_OPTIONS!.startsWith('--max-old-space-size=4096 '), '追加而非覆盖既有 NODE_OPTIONS');
   // 落盘失败（只读临时目录等）→ 静默降级为原环境，不阻断启动
   assert.deepEqual(stdioGuardEnv({ PATH: '/usr/bin' }, () => { throw new Error('EACCES'); }, guardFile), { PATH: '/usr/bin' });
+});
+
+test('withUtf8Locale：三者都缺时按平台注入', () => {
+  assert.deepEqual(withUtf8Locale({}, 'darwin'), { LANG: 'en_US.UTF-8', LC_CTYPE: 'en_US.UTF-8' });
+  assert.deepEqual(withUtf8Locale({}, 'linux'), { LANG: 'C.UTF-8', LC_CTYPE: 'C.UTF-8' });
+  assert.deepEqual(withUtf8Locale({ PATH: '/usr/bin' }, 'linux'), { PATH: '/usr/bin', LANG: 'C.UTF-8', LC_CTYPE: 'C.UTF-8' });
+});
+
+test('withUtf8Locale：已有 LANG 时不覆盖', () => {
+  const env = { LANG: 'zh_CN.UTF-8' };
+  assert.deepEqual(withUtf8Locale(env, 'darwin'), env);
+  assert.deepEqual(withUtf8Locale(env, 'linux'), env);
+});
+
+test('withUtf8Locale：已有 LC_ALL 时不覆盖', () => {
+  const env = { LC_ALL: 'en_US.UTF-8' };
+  assert.deepEqual(withUtf8Locale(env, 'darwin'), env);
+});
+
+test('withUtf8Locale：已有 LC_CTYPE 时不覆盖', () => {
+  const env = { LC_CTYPE: 'C.UTF-8' };
+  assert.deepEqual(withUtf8Locale(env, 'linux'), env);
+});
+
+test('withUtf8Locale：空串视为未设置，仍注入', () => {
+  assert.ok(!('LANG' in withUtf8Locale({ LANG: '' }, 'darwin') && withUtf8Locale({ LANG: '' }, 'darwin').LANG !== 'en_US.UTF-8'));
+  const result = withUtf8Locale({ LANG: '' }, 'darwin');
+  assert.equal(result.LANG, 'en_US.UTF-8');
+});
+
+test('withUtf8Locale：win32 不注入', () => {
+  assert.deepEqual(withUtf8Locale({}, 'win32'), {});
 });

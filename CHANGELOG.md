@@ -1,3 +1,117 @@
+## [99.0.5] - 2026-12-09
+
+### 新增
+
+- **连接 DSH 成功后自动折叠左侧边栏**：`bridgeAck(ok)` 后扩展宿主下发 `bridgeCollapseSidebar` → 父页中转（`html.ts` 下行转发）→ 页面侧桥接（`client.js`）轮询折叠按钮并点击。幂等判定在 `core.js shouldCollapseSidebarButton`（纯函数）：`aria-expanded` 优先（DSH 未来补上即自动生效），否则按 `aria-label` 语义（「收起/collapse」→ 当前展开 → 点击；「打开/open」→ 已折叠 → 不点；语义不明 → 不点，宁可不折叠也不误展开）。选择器只用稳定属性（`[data-sidebar-toggle]` → `[aria-keyshortcuts="Alt+Meta+B"]` → `[aria-label="收起侧边栏"]`），不依赖 hash class。SPA 渲染等待：100ms × 30 轮（约 3s）超时静默放弃；一次性守卫防重复消息/重渲染反复折腾；未握手（`bridgeToken` 为空）时禁用。`BRIDGE_VERSION` 与 `bridge-client/package.json` 同步 bump 至 99.0.5。
+
+## [99.0.4] - 2026-11-25
+
+### 修复
+
+- **终端右键菜单「复制」灰显**：`updateMenuEnabled()` 只用 `readSelectionText()` 判断选区，xterm canvas 选区对其不可见 → 终端里复制永远灰。改为先取 `pasteTargetOf` 判定目标，终端时用 `readXtermSelection()` 取选区；同时终端的剪切/撤销/重做按钮禁用（终端不支持），粘贴按钮启用。
+- **终端/设置页 Cmd+C 仍无反应**：macOS/VS Code 里 Cmd+C 可能被 Electron 菜单 role 先消费、keydown 到不了页面。新增 `installNativeCopyListener()`：握手后注册 `document` 的 `copy` 事件监听，终端走 `readXtermSelection()`、其它走 `readSelectionText()`，非空文本 → `preventDefault + stopPropagation + copyViaBridge`。keydown 路径 `preventDefault` 后不会触发原生 copy，不会双写。
+- **右键菜单增加桥接版本标识**：菜单底部显示 `桥接 v<BRIDGE_VERSION>`（小号灰色、不可点击），用户一眼确认页面跑的是哪个版本。
+
+## [99.0.3] - 2026-11-25
+
+### 修复
+
+- **Cmd+A 在 Lexical contenteditable 里无效**（99.0.2 回归）：`selectAll` 分支对任意 `focusedEditable()` 都先 `el.select()` 再 `setSelectionRange`，但 Lexical 的 contenteditable 没有 `.value/.selectionStart`，`setSelectionRange` 抛错被吞 → 全选失效。新增 `isValueEditable(el)` 纯函数（仅 `typeof el.value === 'string' && typeof el.selectionStart === 'number'` 为 true，即 input/textarea），selectAll 改为先判断：值可编辑 → `el.select()`，否则 → `execCommand('selectAll')` + Selection API 兜底。
+- **桥接版本不一致无提示**：DSH 实例在扩展更新前就已运行时，页面加载的仍是旧版桥接，用户以为已更新但新功能不生效。握手回执 `onBridgeAck` 新增版本比对：读取随包 `bridge-client/package.json` 的 `version`，与 ack 中的 `version` 比较；不一致时（1）`appendLog` 打 `[bridge] stale: page runs vX, bundled vY`，（2）每会话弹一次 `vscode.window.showWarningMessage`：owned 实例 → 「重启服务」按钮调 `retryBridge()`；外部/共享实例（`owned=false`）→ 「查看日志」按钮打开输出通道，不静默杀他人进程。`logInstallResult` 增加 `bundled=<version>` 输出。
+
+### 新增纯函数
+
+- `isValueEditable(el)`：判定元素是否为值可编辑（拥有 `.value` + `.selectionStart`，即 input/textarea），contenteditable 返回 false。
+- `isStaleBridgeVersion(expected, actual)`：判定桥接版本是否过期（expected ≠ actual；空值不判为过期）。
+
+### 新增 i18n
+
+- `bridge.staleVersion` / `bridge.staleVersionExternal`：桥接版本不一致的提示文案（en/zh）。
+- `bridge.staleRestart` / `bridge.staleViewLogs`：操作按钮文案。
+
+## [99.0.2] - 2026-11-25
+
+### 修复
+
+- **设置面板输入框粘贴内容误入会话输入框**：`dispatchPasteToFocused` 优先 `[data-composer-input]`，设置页输入框（不在 composer 内）的 Cmd+V 把文本派发去了会话输入框。新增 `choosePasteTarget(active, hasComposer)` 纯函数决定目标策略：焦点可编辑（含 composer）→ 用 activeElement；无可编辑焦点但有 composer → 用 composer；否则 → activeElement 兜底。派发抛错时回退 composer。
+- **Cmd+C 在设置面板无反应**：VS Code webview 内 `execCommand('copy')` 可能返回 true 但实际没写剪贴板。改为先 `readSelectionText` + `copyViaBridge`（经桥接写入系统剪贴板），无选区文本才 `execCommand` 兜底。
+- **Cmd+X 剪切同理**：先取选区文本 + `copyViaBridge` + `insertTextIntoFocused(el, "")` 删除选区，无文本才 `execCommand` 兜底。
+- **Cmd+A 全选选中整页而非输入框内容**：聚焦可编辑元素时用 `el.select()` / `setSelectionRange(0, value.length)`，避免 `execCommand('selectAll')` 选中整页。
+
+### 新增纯函数
+
+- `choosePasteTarget(active, hasComposer)`：决定粘贴目标策略，返回 `'active' | 'composer'`。
+
+## [99.0.1] - 2026-11-25
+
+### 修复
+
+- **VS Code 面板内 `window.open` 打开外链按钮无反应**：VS Code webview 内 `window.open` 返回 null，导致 DSH 的登录（BrowserLogin）和「联系我们」等流程静默卡死。新增 `installWindowOpenOverride()`：握手成功后覆盖 `window.open`，对白名单 URL 经桥接转发系统浏览器打开并返回最小 WindowProxy 替身（`closed/opener/location.replace/assign/href/close/focus/postMessage`），使登录流程拿到对象后可操作 `location` 并最终 `close()`；`about:blank` / 空串返回占位替身；非 http/https URL 走原生 `window.open`。未握手时不覆盖，避免普通浏览器受影响。
+- **`<a>` 点击拦截不再双发**：`bindLinkInterception` 的 click handler 增加 `defaultPrevented` 检查，DSH 自身已消费的点击（如充值按钮 `showPage` 走站内页）不再额外弹系统浏览器。
+
+### 新增纯函数
+
+- `resolveWindowOpenUrl(url, base)`：归一化 `window.open` 的 url 参数为绝对 URL，空/`about:blank` → `''`，解析失败 → `''`。
+- `createBridgedPopup(openExternal)`：创建最小 WindowProxy 替身，`location` 赋值/replace/assign 时对白名单 URL 调 `openExternal`。
+
+## [99.0.0] - 2026-11-25
+
+### 修复
+
+- **终端内 Cmd+C（macOS）/ Ctrl+Shift+C（Windows/Linux）可复制 xterm 选区**：此前终端内所有非粘贴编辑命令一律放行，导致 Cmd+C 只能发 SIGINT 而无法复制。新增 `isTerminalCopyGesture(e, platform)` 纯函数区分「复制手势」与「中断信号」：macOS 上 Cmd+C（metaKey && !ctrlKey）= 复制，Ctrl+C = SIGINT（放行）；Windows/Linux 上 Ctrl+Shift+C = 复制，Ctrl+C = SIGINT（放行）。复制时向 `.xterm` 元素派发带 DataTransfer 的合成 `ClipboardEvent('copy')`，由 xterm 的 copy 处理器将 selectionText 写入 clipboardData，再经 `copyViaBridge` 写入系统剪贴板。
+- **版本号切换至 99.x 体系**：避免被 Marketplace 线上版本更新影响。
+
+### 测试
+
+- 新增 `isTerminalCopyGesture` 纯函数用例 10 项（darwin Cmd+C / Ctrl+C / Cmd+Ctrl+C；linux Ctrl+Shift+C / Ctrl+C；win32 同 linux；null 安全）。
+- 新增 `pasteTargetOf` 纯函数用例 9 项（terminal / editable / page / composer / null 安全）。
+- 新增 `withUtf8Locale` 纯函数用例 6 项。
+
+## [0.3.39] - 2026-11-25
+
+### 修复
+
+- **修复「会话框粘贴出现两份内容」**：桥向 Lexical composer 派发合成 `ClipboardEvent('paste')` 后，Lexical 的 `PASTE_COMMAND` 会先 `preventDefault()` 再插入文本（`dsh-client-ui-conversation/src/client/input/editor/keymap.ts`），因此 `dispatchEvent` 返回 `false`。旧逻辑把它当作“派发被取消”而回退 `insertTextIntoFocused`，于是同一段文本被插入两次。现改为：`defaultPrevented`（即返回 `false`）视为**已被页面消费、成功**；只有事件未被消费时才回退。终端路径不受影响（xterm 的 paste 处理器只 `stopPropagation`，不 `preventDefault`）。
+
+## [0.3.38] - 2026-11-25
+
+### 修复
+
+- **终端中文乱码修复：locale UTF-8 兜底**：VS Code 从 Dock 启动时 `LANG`/`LC_CTYPE` 常缺失 → PTY 终端落入 C/POSIX locale → zsh 行编辑按字节算列宽 → 中文重绘错位/乱码。新增 `withUtf8Locale(env, platform)` 纯函数：POSIX 下若 `LANG`/`LC_ALL`/`LC_CTYPE` 均未设置（undefined 或空串）则按平台注入 `LANG` + `LC_CTYPE`（darwin → `en_US.UTF-8`，linux → `C.UTF-8`）；任一已有值则不动；win32 不注入。在 spawn dsh 时组合 `withUtf8Locale(stdioGuardEnv(process.env))`，确保 PTY 继承 UTF-8 locale。
+- **修复终端聚焦时 Cmd/Ctrl+V 误粘到会话输入框**：桥接在 window 捕获阶段拦截 keydown 后，`dispatchPasteToComposer` 总是优先 `querySelector("[data-composer-input]")` 而不看焦点 → 终端内粘贴被错误路由到 composer。新增 `pasteTargetOf(target, activeElement)` 纯函数判定目标类型（terminal / editable / page），粘贴按目标分流：终端内读剪贴板后向 xterm 的 helper textarea 派发带 DataTransfer 的 `ClipboardEvent('paste')`，派发失败回退 `insertText`；可编辑元素走焦点优先的 composer；页面走既有 composer 优先。
+- **终端内 Ctrl+C 不再被桥拦截**：终端内非粘贴编辑命令（copy / cut / selectAll / undo / redo）直接放行（不 preventDefault / 不 stopPropagation），让 Ctrl+C 正常发出 SIGINT 等终端信号。只有 paste 仍拦截（避免 VS Code 吞键/双发）。
+- **`dispatchPasteToComposer` 重命名为 `dispatchPasteToFocused` 并改为焦点优先**：activeElement 在 `[data-composer-input]` 内就用它，否则再 `querySelector`，最后回退 activeElement。
+
+### 测试
+
+- 新增 `withUtf8Locale` 纯函数用例 6 项（按平台注入 / 已有 LANG 不覆盖 / LC_ALL/LC_CTYPE 存在不覆盖 / 空串视为未设置 / win32 不注入）。
+- 新增 `pasteTargetOf` 纯函数用例 9 项（terminal / editable / page / composer / null 安全）；全量 ≥459 项。
+
+## [0.3.36] - 2026-11-25
+
+### 修复
+
+- **修复「第二个 VS Code 窗口打开 DSH 时 3080 端口被判为 foreign → 静默换端口」**：新版 dsh (0.2.3+) 无令牌访问 `GET /` 返回 HTML 登录页（`content-type: text/html`，标题 "Connect to this Host"，CSS 变量 `--dsw-*`），而 detect.ts 只识别纯文本 `dsh web authentication required` → 401 HTML 页被误判为 foreign。新增 HTML 认证标记识别，401 且响应含 DSH 特征时判为 `dsh-unauthenticated`，走既有鉴权阶梯（Cookie 复用 → 失败弹三选一）。
+- **修复「已审阅标记随端口变化/代理重启丢失」**：代理对 DSH HTML 页面注入同源脚本 `restore.js`，在 document-start 阶段将扩展侧 globalState 持久化的 localStorage 快照写回页面，并 hook Storage 变更回传扩展侧，实现跨端口/跨重启的标记持久化。restore.js 每次请求时通过 getter 取最新快照，并在写入前清理不在快照中的过期键，防止已删除标记"复活"。
+- **`dsh.proxyPort` 默认值改为 0（随机端口）**：配合扩展侧持久化方案，不再依赖固定端口保持 iframe origin 稳定。设为固定端口 (>0) 仍可保持 origin 稳定（双保险）。
+- **安全加固**：storageSync 消息校验来源（`e.source === iframeEl.contentWindow`）；key 必须以 `dsh.forge-viewed.v1.` 前缀开头；value 长度上限 256KB。
+
+### 测试
+
+- 新增 HTML 认证标记识别用例 3 项 + 代理注入/虚拟路径用例 5 项；全量 ≥442 项。
+
+## [0.3.35] - 2026-11-25
+
+### 新增
+
+- **新增设置 `dsh.proxyPort`（默认 47880，`0` = 每次随机）**：面板 iframe 的本地反向代理由 `listen(0)` 随机端口改为可配置固定端口，使 iframe 的 origin 在重连、扩展宿主重启、断开-重连后保持稳定，从而保留按 origin 存放的 localStorage 状态（典型：DSH 代码评审的「已审阅」标记）。
+- 默认值刻意选在 47880：远离 dsh 端口自动替换的 `port+1..port+50` 候选区间（如 3080 → 3081…3130），避免与插件自身换端口逻辑互抢；固定端口被占用时仍自动回退随机端口并打日志 `[proxy] 固定端口 X 已被占用，回退到随机端口`。
+- `stop()` 只重置运行态端口、保留配置端口，代理因 token 变化重建时仍复用同一端口。
+
+### 测试
+
+- 更新 config 用例覆盖 `proxyPort` 默认值与非法值回落；全量 434 项，433 通过，1 项为存量环境问题（`真实 dsh web` 探测断言，HEAD 基线同样失败）。
+
 ## [0.3.34] - 2026-11-18
 
 ### 修复
