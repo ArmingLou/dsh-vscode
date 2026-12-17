@@ -133,7 +133,7 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
 
   /**
    * 执行手动断开：置粘性断开标志并立即重渲染断开占位页（iframe 随之销毁）。
-   * 只作用于本面板实例；后端进程/子进程所有权/健康探测均不受影响（停掉窗口共享
+   * 只作用于本面板实例；后端进程/子进程所有权均不受影响（停掉窗口共享
    * 嵌入代理由入口侧在断开后调用 manager.disconnectEmbed() 完成）。已断开或
    * 「远程未启用」窗口（无任何可断内容）返回 false（无操作）。
    */
@@ -150,24 +150,24 @@ export class DshPanelProvider implements vscode.WebviewViewProvider {
   private onMessage(msg: PanelMessage): void {
     switch (msg.type) {
       case 'retry':
+        // 「重试」（启动失败占位页）：手动操作——重置界面并强制重新探测/重建服务与代理
+        this.detached = false;
         this.manager.clearConflictAbandoned();
-        void this.manager.ensureRunning();
+        ++this.renderGen; // 使进行中的异步 URL 解析过期，防止旧结果覆盖重连后的界面
+        this.pendingExternalUrl = null;
+        this.render();
+        void this.manager.reconnect();
         break;
       case 'reconnect': {
         // 「重新连接」（断开占位页/服务断开/手动停止占位页共用按钮）：
-        // 手动断开后的重连必须显式重建代理——manager 就绪态下 ensureRunning 会短路
-        // （state==='ready' 直接返回），不会重建已被停掉的嵌入代理。
-        const wasDetached = this.detached;
+        // 手动 reconnect 必须强制重新探测并重建服务/代理，不走 ensureRunning 的
+        // ready 短路（服务可能已死但界面仍保留）；存活的复用、失联的重新 spawn。
         this.detached = false;
         this.manager.clearConflictAbandoned(); // 用户显式重连：清除放弃记忆，允许重新探测
-        if (wasDetached && this.manager.getSnapshot().state === 'ready') {
-          void this.manager.ensureEmbed().then(() => {
-            if (!this.detached) this.render(); // 重连期间未被再次断开才恢复渲染
-          });
-        } else {
-          // 原有语义：服务未就绪/被停 → 走 ensureRunning 全流程（就绪时由启动流程建代理）
-          void this.manager.ensureRunning();
-        }
+        ++this.renderGen; // 使进行中的异步 URL 解析过期，防止旧结果覆盖重连后的界面
+        this.pendingExternalUrl = null;
+        this.render();
+        void this.manager.reconnect();
         break;
       }
       case 'restart':

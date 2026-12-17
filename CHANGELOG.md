@@ -1,3 +1,13 @@
+## [99.0.6] - 2026-12-17
+
+### 修复
+
+- **去掉周期性健康探测导致的自动断开**：移除了 `ServiceManager` 就绪后的 30s 健康探测定时器（`healthIntervalMs` 配置项、`healthTimer` / `clearHealthWatch` 及其在各状态流转中的调用一并删除）。服务进程意外退出或失联时，扩展不再自动把状态置 `idle` 并重渲染断开占位页——界面与快照保持不变。
+- **手动重连接管恢复**：新增 `ServiceManager.reconnect()`，不因 `state==='ready'` 短路，强制重新探测当前目标：目标仍存活（`dsh`）则复用（保留自有子进程 `owned` 归属）；探测非 `dsh` 且本窗口自启子进程仍存活时短间隔复探确认，仍非 `dsh` 则保留进程与当前状态（不杀不重启，判死以 child exit 为准，避免高负载探测超时误杀共享服务）；子进程确已退出时再由 `doStart()` 完整重跑探测/复用/冲突决策/重新 spawn。预探测结果传入 `doStart()` 复用，避免两次探测结果漂移；探测统一携带会话 Cookie（Cookie 复用实例不再被误判未认证）。用户显式操作会清除端口冲突放弃记忆与令牌重试记录（与 `restart` 对齐）。
+- **重连判死竞态修复**：spawn 前若仍持有旧子进程引用先安全停止再重启，避免探测漂移下未停旧 child 就 spawn 产生孤儿进程。
+- **面板按钮统一走强制重连**：`retry`（启动失败占位页）与 `reconnect`（断开/手动停止占位页）均改为重置断开状态、`clearConflictAbandoned()`、推进 `renderGen` 使进行中的异步 URL 解析过期、清空 `pendingExternalUrl`、立即 `render()` 后调用 `manager.reconnect()`；不再依赖 `ensureRunning()` 的 `ready` 短路或旧的 `ensureEmbed()` 分支。
+- 桥接版本随扩展版本同步 bump 至 99.0.6（`bridge-client/package.json` 与 `client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.5] - 2026-12-09
 
 ### 新增

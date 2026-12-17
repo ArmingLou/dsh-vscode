@@ -98,11 +98,17 @@ test('真实 dsh web：启动/复用/停止/意外退出全流程', { skip: !has
     assert.ok(s3.embedUrl && s3.embedUrl !== s1.embedUrl, '重启后代理地址应更新');
     assert.equal((await fetch(s3.embedUrl!)).status, 200, '新代理应可用');
 
-    // 5) 意外退出检测：直接杀进程 → 状态回 idle
+    // 5) 意外退出：直接杀进程 → 界面快照保持 ready（不自动断开/不重渲染断开页），
+    //    但服务实际已死；手动 reconnect() 应重新探测并 spawn 恢复 ready
     runner.lastChild?.kill('SIGKILL');
     await new Promise((r) => setTimeout(r, 800));
-    assert.equal(manager.getSnapshot().state, 'idle');
-    assert.equal(await probeService('127.0.0.1', port, 3000), 'down');
+    assert.equal(manager.getSnapshot().state, 'ready', '意外退出不自动置 idle（界面保留）');
+    assert.equal(await probeService('127.0.0.1', port, 3000), 'down', '服务实际已死');
+    const s5 = await manager.reconnect();
+    assert.equal(s5.state, 'ready');
+    const token5 = new URL(s5.url!).searchParams.get('token') ?? '';
+    assert.ok(token5 !== '' && token5 !== token3, '手动重连应重新 spawn 并解析出新令牌');
+    assert.equal(await probeService('127.0.0.1', port, 3000, token5), 'dsh');
   } finally {
     await manager.stop(); // 清理：确保不残留 dsh 进程
     manager.dispose();

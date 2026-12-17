@@ -862,7 +862,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * 面板未在显示（命令面板触发等）时不操作——沿用旧语义：面板隐藏时绝不误断。
    * 单面板语义：断开面板（粘性占位页 + 销毁 iframe）后，本窗口已无任何面板在嵌入
    * 「窗口共享嵌入代理」→ 无条件停掉代理（disconnectEmbed 幂等，代理未启用时为 no-op；
-   * 后端进程、子进程所有权、退出钩子、健康探测一律不受影响）。
+   * 后端进程、子进程所有权、退出钩子、状态快照一律不受影响）。
    */
   function disconnectPanelCmd(): void {
     if (!panel.isViewVisible()) return; // 面板未在显示：命令无操作

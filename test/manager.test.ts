@@ -336,14 +336,20 @@ test('等待中子进程退出但端口已有 dsh（残留实例自愈）：复�
   h.manager.dispose();
 });
 
-test('ready 后子进程意外退出：回到 idle（面板据此显示已断开）', async () => {
+test('ready 后子进程意外退出：不自动回 idle/不改界面，仅清理内部状态（owner 记录/代理）', async () => {
   const h = makeHarness();
   h.probeQueue = ['down', 'dsh'];
   await h.manager.ensureRunning();
-  assert.equal(h.manager.getSnapshot().state, 'ready');
+  const before = h.manager.getSnapshot();
+  assert.equal(before.state, 'ready');
+  assert.ok(before.url, '已就绪应有 URL');
   h.child?.emitExit(1);
-  assert.equal(h.manager.getSnapshot().state, 'idle');
-  assert.equal(h.manager.getSnapshot().url, null);
+  const after = h.manager.getSnapshot();
+  assert.equal(after.state, 'ready', '子进程意外退出不得自动置 idle（界面保留）');
+  assert.equal(after.url, before.url, '快照 URL 保留（不触发 provider 重渲染断开页）');
+  assert.equal(after.embedUrl, before.embedUrl, '快照 embedUrl 保留');
+  await new Promise((r) => setTimeout(r, 5)); // 等 void 的异步记录清理完成
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '意外退出应清除 owner 记录');
   h.manager.dispose();
 });
 
@@ -474,14 +480,19 @@ test('启动等待阶段 stop()：立即停掉子进程、流程以 idle 结束�
   h.manager.dispose();
 });
 
-test('复用外部服务失联：健康探测发现后回到 idle（面板显示已断开）', async () => {
-  const h = makeHarness({}, { healthIntervalMs: 30 });
+test('就绪后不再周期健康探测：外部服务探测失败也不自动断开（不置 idle/不停代理）', async () => {
+  const h = makeHarness();
   h.probeQueue = ['dsh'];
   await h.manager.ensureRunning();
-  assert.equal(h.manager.getSnapshot().state, 'ready');
+  const before = h.manager.getSnapshot();
+  assert.equal(before.state, 'ready');
+  const probesAtReady = h.probeCount;
   h.probeQueue = ['down']; // 外部服务失联
   await new Promise((r) => setTimeout(r, 90));
-  assert.equal(h.manager.getSnapshot().state, 'idle');
+  assert.equal(h.probeCount, probesAtReady, '就绪后不得再有周期探测');
+  assert.equal(h.manager.getSnapshot().state, 'ready', '探测失败不得自动回 idle');
+  assert.equal(h.manager.getSnapshot().embedUrl, before.embedUrl, '快照保持');
+  assert.equal(h.proxyStops, 0, '不得自动停代理');
   h.manager.dispose();
 });
 
@@ -543,18 +554,17 @@ test('去掉 cwd 重试仍抛 EINVAL 时置 err.spawnEinval', async () => {
   h.manager.dispose();
 });
 
-test('复用外部服务 stop()：清理健康定时器并回到 idle', async () => {
-  const h = makeHarness({}, { healthIntervalMs: 30 });
+test('复用外部服务 stop()：回到 idle 且停止后没有任何残余探测', async () => {
+  const h = makeHarness();
   h.probeQueue = ['dsh'];
   await h.manager.ensureRunning();
   assert.equal(h.manager.getSnapshot().state, 'ready');
   await h.manager.stop();
   assert.equal(h.manager.getSnapshot().state, 'idle');
-  // 停止后不应再有探测发生：若定时器泄漏，30ms 间隔会在 90ms 内触发约 3 次探测
   const probesBefore = h.probeCount;
   h.probeQueue = ['foreign'];
   await new Promise((r) => setTimeout(r, 90));
-  assert.equal(h.probeCount, probesBefore); // 无新增探测 = 定时器已清理
+  assert.equal(h.probeCount, probesBefore, '无新增探测（无周期健康监控）');
   h.manager.dispose();
 });
 test('旧版 dsh 不支持 --no-open：识别 stderr 后去掉该参数原端口重启（不级联换端口）', async () => {
@@ -601,12 +611,11 @@ test('extractAuthToken：解析 "dsh web: ...?token=..." 启动行（纯函数�
   assert.equal(extractAuthToken(''), null);
 });
 
-test('新版 dsh：解析启动行访问令牌 → ready 且 URL 携带 ?token，就绪/健康探测都带令牌', async () => {
+test('新版 dsh：解析启动行访问令牌 → ready 且 URL 携带 ?token，就绪探测携带令牌（无周期健康探测）', async () => {
   const token = 'G8lxUIZsB9TpX_pZI_2jJG2P1H-yxHqHTChB8qJZOlE';
   const probeTokens: (string | null)[] = [];
   // 模拟新版 dsh：未带令牌探测一律「未就绪」（实际是 401 → foreign），带正确令牌才就绪
   const h = makeHarness(undefined, {
-    healthIntervalMs: 30,
     probeService: async (_host, _port, _timeout, t) => {
       probeTokens.push(t ?? null);
       return t === token ? 'dsh' : 'down';
@@ -625,12 +634,11 @@ test('新版 dsh：解析启动行访问令牌 → ready 且 URL 携带 ?token�
   assert.deepEqual(h.proxyCreations[0].token, token, '代理应使用解析出的令牌做交换');
   assert.equal(h.proxyCreations[0].target.port, 3080);
   assert.ok(s.embedUrl?.startsWith('http://127.0.0.1:'), 'ready 应携带面板嵌入地址');
-  // 健康探测同样携带令牌：ready 后等一个健康周期，探测参数应始终是令牌而非 null
+  // 就绪后不再周期探测（健康监控已移除）：等待一段时间也不应再有任何探测
   const before = probeTokens.length;
   await new Promise((r) => setTimeout(r, 70));
-  const healthProbes = probeTokens.slice(before);
-  assert.ok(healthProbes.length > 0, '应有健康探测发生');
-  assert.ok(healthProbes.every((t) => t === token), '健康探测必须携带令牌（否则 401 被误判为服务失联）');
+  assert.equal(probeTokens.length, before, '就绪后不得再有周期健康探测');
+  assert.equal(h.manager.getSnapshot().state, 'ready');
   h.manager.dispose();
 });
 
@@ -806,7 +814,7 @@ test('自有实例令牌交换成功：会话 Cookie 自动持久化（跨窗口
 });
 
 test('dsh-unauthenticated：持久化 Cookie 命中 → 复用（owned=false），代理以 Cookie 启动，无需决策', async () => {
-  const h = makeHarness({}, { healthIntervalMs: 30 });
+  const h = makeHarness();
   h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-keep=1');
   // 首探（无令牌）→ dsh-unauthenticated；Cookie 探测 → dsh（命中后健康探测持续返回 dsh）
   h.probeQueue = ['dsh-unauthenticated', 'dsh'];
@@ -817,12 +825,11 @@ test('dsh-unauthenticated：持久化 Cookie 命中 → 复用（owned=false）�
   assert.equal(h.spawnCount, 0, '不应启动子进程');
   assert.equal(h.proxyCreations[0].initialCookie, 'dsh-auth-keep=1', '代理应以持久化 Cookie 预置启动');
   assert.equal(h.proxyCreations[0].token, '', '无令牌复用：代理不走令牌交换');
-  // 健康探测携带会话 Cookie（否则 401 被误判为失联）
+  // 就绪后无周期探测；探测若发生也不得改变状态
   const before = h.probeCount;
   await new Promise((r) => setTimeout(r, 70));
-  const healthCookies = h.probeCookies.slice(before);
-  assert.ok(healthCookies.length > 0, '应有健康探测发生');
-  assert.ok(healthCookies.every((c) => c === 'dsh-auth-keep=1'), '健康探测必须携带会话 Cookie');
+  assert.equal(h.probeCount, before, '就绪后不得再有周期健康探测');
+  assert.equal(h.manager.getSnapshot().state, 'ready');
   // stop() 只脱钩不清持久化凭据（实例仍在运行，下次启动验证后仍可复用）
   await h.manager.stop();
   assert.equal(h.manager.getSnapshot().state, 'idle');
@@ -891,16 +898,18 @@ test('dsh-unauthenticated + autoStart=false：不弹三选一，直接报 err.po
   h.manager.dispose();
 });
 
-test('Cookie 复用实例会话失效：健康探测发现后清除持久化 Cookie 并回 idle', async () => {
-  const h = makeHarness({}, { healthIntervalMs: 30 });
+test('就绪后无周期健康探测：Cookie 复用实例探测失败也不自动断开/不清持久化 Cookie', async () => {
+  const h = makeHarness();
   h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-stale=1');
   h.probeQueue = ['dsh-unauthenticated', 'dsh'];
   await h.manager.ensureRunning();
   assert.equal(h.manager.getSnapshot().state, 'ready');
+  const probesAtReady = h.probeCount;
   h.probeQueue = ['dsh-unauthenticated']; // Cookie 失效（带 Cookie 探测仍 401）
   await new Promise((r) => setTimeout(r, 90));
-  assert.equal(h.manager.getSnapshot().state, 'idle', '健康探测未命中应回到 idle');
-  assert.equal(h.cookieJar.has('127.0.0.1:3080'), false, '失效 Cookie 应从存储清除');
+  assert.equal(h.probeCount, probesAtReady, '不得再有周期探测');
+  assert.equal(h.manager.getSnapshot().state, 'ready', '不得自动回 idle');
+  assert.equal(h.cookieJar.has('127.0.0.1:3080'), true, '不得因探测失败清除持久化 Cookie');
   h.manager.dispose();
 });
 
@@ -1311,7 +1320,7 @@ test('崩溃自愈路径取消：同样走 abandoned → idle，不换端口不�
 });
 
 // —— 「断开面板连接」（disconnectEmbed / ensureEmbed）——
-// 用户断开 = 只停窗口嵌入代理 + 清 embedUrl；后端进程/子进程所有权/退出钩子/健康探测语义不变。
+// 用户断开 = 只停窗口嵌入代理 + 清 embedUrl；后端进程/子进程所有权/退出钩子/状态快照语义不变。
 
 test('disconnectEmbed()：只停代理并清 embedUrl，服务保持 ready、子进程不被杀、owned 不变', async () => {
   const h = makeHarness(undefined, {
@@ -1399,6 +1408,149 @@ test('ensureEmbed()：旧版 dsh（无令牌/无代理）断开与重连均为�
   h.manager.dispose();
 });
 
+test('reconnect()：服务仍存活 → 复用不杀子进程、保持 owned 与登记（不走 ready 短路但也不重启）', async () => {
+  const h = makeHarness();
+  await bootOwned(h);
+  const childBefore = h.child;
+  const spawnBefore = h.spawnCount;
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready');
+  assert.equal(s.owned, true, '自有子进程仍存活应保持 owned=true');
+  assert.equal(h.spawnCount, spawnBefore, '存活服务不应重新 spawn');
+  assert.equal(h.child, childBefore, '子进程引用不变');
+  assert.equal(childBefore?.killed.length ?? 0, 0, '不得停掉存活的子进程');
+  assert.deepEqual(h.usersJar.get('127.0.0.1:3080'), [process.pid], '仍登记为使用者');
+  assert.equal(h.ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：服务已死（子进程意外退出后）→ 强制重新探测并 spawn 新进程恢复 ready', async () => {
+  const h = makeHarness();
+  h.probeQueue = ['down', 'dsh'];
+  await h.manager.ensureRunning();
+  const oldChild = h.child;
+  h.child?.emitExit(1); // 子进程意外退出：内部清 child/owner/代理，界面快照保持 ready
+  assert.equal(h.manager.getSnapshot().state, 'ready');
+  await new Promise((r) => setTimeout(r, 5));
+  // reconnect：预探测 down → 无 child → doStart 探测 down → spawn → 等待循环 dsh
+  h.probeQueue = ['down', 'down', 'dsh'];
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready');
+  assert.equal(s.owned, true);
+  assert.equal(h.spawnCount, 2, '应重新 spawn 一次');
+  assert.notEqual(h.child, oldChild, '应换成新子进程');
+  assert.deepEqual(h.usersJar.get('127.0.0.1:3080'), [process.pid], '恢复就绪应重新登记');
+  assert.equal(h.ownerJar.get('127.0.0.1:3080'), 1234, '恢复就绪应重新发布 owner 记录');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：手动断开嵌入后 → 复建代理并恢复 embedUrl（存活服务不重启）', async () => {
+  const token = 'TOK-RECONNECT';
+  const h = makeHarness(undefined, {
+    probeService: async (_host, _port, _timeout, t) => (t === token ? 'dsh' : 'down'),
+  });
+  const p = h.manager.ensureRunning();
+  await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout(`dsh web: http://127.0.0.1:3080/?token=${token}\n`);
+  await p;
+  assert.equal(h.proxyStarts, 1);
+  await h.manager.disconnectEmbed();
+  assert.equal(h.manager.getSnapshot().embedUrl, null);
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready');
+  assert.ok(s.embedUrl?.startsWith('http://127.0.0.1:'), 'embedUrl 应恢复');
+  assert.equal(h.proxyStarts, 2, '应重建代理');
+  assert.equal(h.spawnCount, 1, '存活服务不重新 spawn');
+  assert.equal(h.child?.killed.length ?? 0, 0, '不得停掉存活的子进程');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：探测 down 但自启子进程仍存活 → 不杀不重启（高负载探测超时不得误杀共享服务）', async () => {
+  const h = makeHarness();
+  await bootOwned(h);
+  const childBefore = h.child;
+  const spawnBefore = h.spawnCount;
+  const proxyStopsBefore = h.proxyStops;
+  const probesBefore = h.probeCount;
+  h.probeQueue = ['down']; // 单次探测超时/抖动
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready', '保留现有就绪状态，不因单次探测 down 判死');
+  assert.equal(h.probeCount, probesBefore + 2, '应短间隔复探一次确认');
+  assert.equal(h.child, childBefore, '子进程引用不变');
+  assert.equal(childBefore?.killed.length ?? 0, 0, '不得停掉仍存活的子进程');
+  assert.equal(h.spawnCount, spawnBefore, '不得重新 spawn（会遗留孤儿/重复实例）');
+  assert.equal(h.proxyStops, proxyStopsBefore, '不得走 stopOwned（会停代理）');
+  assert.equal(h.ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：探测 down 但复探确认 dsh（瞬时抖动）→ 复用不杀不重启', async () => {
+  const h = makeHarness();
+  await bootOwned(h);
+  const childBefore = h.child;
+  const spawnBefore = h.spawnCount;
+  h.probeQueue = ['down', 'dsh'];
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready', '复探命中应恢复/保持 ready');
+  assert.equal(s.owned, true, '自有子进程仍存活保持 owned=true');
+  assert.equal(h.child, childBefore, '子进程引用不变');
+  assert.equal(childBefore?.killed.length ?? 0, 0, '不得停掉仍存活的子进程');
+  assert.equal(h.spawnCount, spawnBefore, '不得重新 spawn');
+  assert.equal(h.ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：预探测 dsh 后复探 down（结果漂移）→ 复用预探测结果，不二次探测、不 spawn、不杀旧 child', async () => {
+  const h = makeHarness();
+  await bootOwned(h);
+  const childBefore = h.child;
+  const spawnBefore = h.spawnCount;
+  const probesBefore = h.probeCount;
+  h.probeQueue = ['dsh', 'down']; // 若二次探测会得到 down
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready');
+  assert.equal(h.probeCount, probesBefore + 1, '应复用预探测结果，不再二次探测');
+  assert.equal(h.spawnCount, spawnBefore, '不得 spawn 第二个进程');
+  assert.equal(h.child, childBefore, '旧子进程引用不变');
+  assert.equal(childBefore?.killed.length ?? 0, 0, '不得停掉存活的旧子进程');
+  assert.equal(s.owned, true, '自有子进程仍存活保持 owned=true');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：Cookie 复用实例 → 预探测即带会话 Cookie 并命中 dsh，不触发冲突决策', async () => {
+  const cookie = 'dsh-auth-keep=1';
+  let askCalls = 0;
+  const h = makeHarness(undefined, {
+    askPortConflict: async () => { askCalls += 1; return { kind: 'cancel' }; },
+    probeService: async (_host, _port, _timeout, t, c) => {
+      h.probeCount += 1;
+      h.probeTokens.push(t ?? null);
+      h.probeCookies.push(c ?? null);
+      return c === cookie ? 'dsh' : 'dsh-unauthenticated';
+    },
+  });
+  h.cookieJar.set('127.0.0.1:3080', cookie);
+  const s1 = await h.manager.ensureRunning();
+  assert.equal(s1.state, 'ready');
+  assert.equal(s1.owned, false, 'Cookie 复用外部实例');
+  const probesBefore = h.probeCount;
+  const cookiesBefore = h.probeCookies.length;
+  const s2 = await h.manager.reconnect();
+  assert.equal(s2.state, 'ready');
+  assert.equal(h.probeCookies[cookiesBefore], cookie, 'reconnect 第一次探测即带会话 Cookie');
+  assert.equal(h.probeCount, probesBefore + 1, '预探测命中后复用结果，不再二次探测');
+  assert.equal(askCalls, 0, '不应触发端口冲突决策');
+  assert.ok(s2.embedUrl?.startsWith('http://127.0.0.1:'), 'Cookie 复用仍保留代理嵌入地址');
+  h.manager.dispose();
+});
+
 // —— 共享服务跨窗口「强制停止」（owner pid 记录 + 复用窗口 stopSharedService）——
 
 // —— owner 记录生命周期（owner 窗口侧写入/清理；模拟 globalState 的 ownerJar）——
@@ -1428,7 +1580,7 @@ test('restart()：先停旧进程清记录，新进程就绪后重新写入 owne
   h.manager.dispose();
 });
 
-test('自启子进程被外部终止（意外退出）：回 idle、停代理、清 owner 记录（owner 窗口侧自动感知）', async () => {
+test('自启子进程被外部终止（意外退出）：界面保留（state 仍 ready）、停代理、清 owner 记录', async () => {
   const h = makeHarness(undefined, {
     probeService: async (_host, _port, _timeout, t) => (t === 'TOK-A' ? 'dsh' : 'down'),
   });
@@ -1441,8 +1593,9 @@ test('自启子进程被外部终止（意外退出）：回 idle、停代理、
   assert.equal(h.ownerJar.get('127.0.0.1:3080'), 1234, '就绪应已写 owner 记录');
   assert.equal(h.proxyStarts, 1);
   h.child?.emitExit(1); // 模拟另一窗口强停 kill 了该进程
-  assert.equal(h.manager.getSnapshot().state, 'idle');
-  assert.equal(h.proxyStops, 1, '代理随服务停止');
+  assert.equal(h.manager.getSnapshot().state, 'ready', '意外退出不置 idle（界面保留）');
+  assert.ok(h.manager.getSnapshot().url, '快照 URL 保留');
+  assert.equal(h.proxyStops, 1, '代理随令牌销毁');
   await new Promise((r) => setTimeout(r, 5)); // 等 void 的异步记录清理完成
   assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '子进程意外退出应清除 owner 记录');
   h.manager.dispose();
@@ -1762,16 +1915,17 @@ test('协议：退出清理前过滤崩溃窗口残留的死 pid（已死使用�
   b.manager.dispose();
 });
 
-test('协议：登记/注销随就绪与 idle 流转（子进程意外退出 → 注销；再次就绪 → 重新登记；stop → 注销）', async () => {
+test('协议：登记/注销随就绪与停止流转（子进程意外退出 → 注销登记但界面保持；重启就绪 → 重新登记；stop → 注销）', async () => {
   const h = makeHarness();
   await bootOwned(h);
   assert.deepEqual(h.usersJar.get('127.0.0.1:3080'), [process.pid], '就绪应登记');
-  h.child?.emitExit(1); // 子进程意外退出（服务被杀/崩溃）→ 回 idle
-  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.child?.emitExit(1); // 子进程意外退出（服务被杀/崩溃）→ 内部注销登记，不改界面状态
+  assert.equal(h.manager.getSnapshot().state, 'ready', '意外退出不置 idle（界面保留）');
   await new Promise((r) => setTimeout(r, 5)); // 等 void 的异步注销完成
-  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '服务死亡回 idle 应注销');
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '子进程意外退出应注销使用者登记');
   assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '意外退出清 owner 记录');
-  await bootOwned(h); // 重新启动就绪
+  h.probeQueue = ['down', 'dsh'];
+  await h.manager.restart(); // 重新启动就绪（state 仍 ready，需显式 restart/reconnect）
   assert.deepEqual(h.usersJar.get('127.0.0.1:3080'), [process.pid], '再次就绪应重新登记');
   await h.manager.stop(); // 手动停止（脱钩）→ 注销
   assert.equal(h.usersJar.has('127.0.0.1:3080'), false, 'stop 脱钩应注销');
@@ -1872,7 +2026,7 @@ test('F2：注册表读取失败 → 保守不杀（宁留孤儿不误杀共享�
   h.manager.dispose();
 });
 
-test('F2：健康失联回 idle 但子进程仍存活（child 保留）→ 退出按注册表移交，不再绕过注册表直接 stop 误杀', async () => {
+test('F2：探测失败不再置 idle（界面保留、child 保留）→ 退出按注册表移交，不再绕过注册表直接 stop 误杀', async () => {
   const ownerJar = new Map<string, number>();
   const usersJar = new Map<string, number[]>();
   const extKills: number[] = [];
@@ -1888,15 +2042,17 @@ test('F2：健康失联回 idle 但子进程仍存活（child 保留）→ 退�
       stop: async (pid: number) => { extKills.push(pid); },
     },
   };
-  const a = makeHarness(undefined, { selfPid: 9001, healthIntervalMs: 20, ...shared });
+  const a = makeHarness(undefined, { selfPid: 9001, ...shared });
   const b = makeHarness(undefined, { selfPid: 9002, ...shared });
   await bootOwned(a);
   await bootReuse(b);
   assert.ok(a.child, '自启子进程在册');
-  a.probeQueue = ['down']; // A 的健康探测瞬时失败（服务繁忙/网络抖动）
+  const probesBefore = a.probeCount;
+  a.probeQueue = ['down'];
   await new Promise((r) => setTimeout(r, 60));
-  assert.equal(a.manager.getSnapshot().state, 'idle', '健康失联：回 idle');
-  assert.ok(a.child, '但子进程仍存活（健康失败路径不杀自有子进程——B 仍在使用的共享服务）');
+  assert.equal(a.probeCount, probesBefore, '无周期健康探测：就绪后在间隔内不得再有探测');
+  assert.equal(a.manager.getSnapshot().state, 'ready', '探测失败不再自动回 idle（界面保留）');
+  assert.ok(a.child, '子进程仍存活（不杀自有子进程——B 仍在使用的共享服务）');
   // B 仍在册 → A 退出必须移交（v0.3.11 旧行为：state!=ready 绕过注册表直接 stop → 误杀）
   await a.manager.releaseOnExit(true);
   assert.equal(a.child?.killed.length ?? 0, 0, '仍有其他使用者：移交不杀');
@@ -2140,7 +2296,7 @@ test('owner Stop：还有其他窗口在用 → 选「停止服务」→ 子进�
   assert.equal(askCalls.length, 1, '还有其他使用者：弹窗');
   assert.ok((a.child?.killed ?? []).includes('SIGTERM'), '确认停止后应停掉自启子进程');
   assert.equal(ownerJar.has('127.0.0.1:3080'), false, '停止服务后清 owner 记录');
-  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9002], '本窗口注销，B 仍在册（B 侧将由健康探测发现服务已死）');
+  assert.deepEqual(usersJar.get('127.0.0.1:3080'), [9002], '本窗口注销，B 仍在册（无周期健康探测，B 侧需手动重连才感知服务已死）');
   assert.equal(a.manager.getSnapshot().state, 'idle');
   assert.equal(a.manager.getSnapshot().owned, false);
   a.manager.dispose();

@@ -196,8 +196,6 @@ export interface ManagerDeps {
   askStopOwned?: (info: OwnedStopAskInfo) => Promise<OwnedStopDecision>;
   /** 崩溃自愈 Cookie 复用的宽限重试间隔（毫秒，默认 1000；单测注入小值缩短用例耗时） */
   cookieGraceDelayMs?: number;
-  /** 就绪后的健康探测间隔（毫秒，默认 30000；≤0 关闭探测） */
-  healthIntervalMs?: number;
   /** 启动总超时（毫秒，默认 15000） */
   startTimeoutMs?: number;
   /**
@@ -269,7 +267,7 @@ export interface UsersRecord {
  *
  * 协议背景：「最后一个使用该 dsh 服务的 VS Code 窗口退出后才自动清理服务进程」——
  * 窗口在 manager 进入 ready（连接该服务，含自启就绪与复用就绪）时登记本窗口扩展宿主 pid；
- * 停止使用（stop/脱钩/失联回 idle/重启）与窗口退出时注销。退出清理（releaseOnExit）前用
+ * 停止使用（stop/脱钩/退出/重启）与窗口退出时注销。退出清理（releaseOnExit）前用
  * isProcessAlive 过滤死 pid（窗口崩溃/强杀残留）：仍有其他存活使用者 → 移交不杀；
  * 自己是最后使用者才按 owner 记录/自启子进程清理。
  * 未注入（旧装配缺省）→ 不登记不协调，退出清理降级为旧行为（owner 窗口退出即杀）。
@@ -351,8 +349,6 @@ export type OwnedStopOutcome = 'stopped' | 'handover' | 'no-others' | 'unknown' 
 
 /** 启动总超时默认值（毫秒）——dsh 冷启动约 14s，留 4x 余量覆盖慢机/多实例；按用户决定固定 60s */
 const DEFAULT_START_TIMEOUT_MS = 60000;
-/** 就绪后健康探测间隔默认值（毫秒） */
-const DEFAULT_HEALTH_INTERVAL_MS = 30000;
 /** 「崩溃后换端口重启」的最大轮数（防死循环；超过后报启动崩溃） */
 const PORT_FALLBACK_MAX_ROUNDS = 3;
 /** ensureProxy 失败重试次数 */
@@ -367,6 +363,9 @@ const PROXY_RETRY_DELAY_MS = 1000;
 const COOKIE_REUSE_GRACE_ATTEMPTS = 3;
 /** 崩溃自愈 Cookie 复用的宽限重试间隔（毫秒） */
 const COOKIE_REUSE_GRACE_DELAY_MS = 1000;
+/** 手动重连时「探测 down 但自启子进程仍存活」的短间隔复探等待（毫秒）：
+ * 高负载下单次探测超时不能判死子进程，停顿后复探确认，避免误杀共享服务。 */
+const RECONNECT_RECHECK_DELAY_MS = 100;
 /**
  * 退出清理「最后使用者」判定后的延迟复查窗口（毫秒）：吸收跨窗口 globalState 镜像
  * 同步延迟（B 刚登记、A 镜像尚未收到广播的短暂窗口）。400ms + 现有 stopChild 收尾
@@ -396,8 +395,6 @@ export class ServiceManager {
   private listeners = new Set<(s: ServiceSnapshot) => void>();
   /** 进行中的启动/重启流程（防并发，幂等复用） */
   private op: Promise<ServiceSnapshot> | null = null;
-  /** 就绪后的健康探测定时器（兜底外部服务失联/子进程活着但服务已死） */
-  private healthTimer: NodeJS.Timeout | null = null;
   /** 停止请求标志：启动流程进行中也要立即停掉已 spawn 的子进程 */
   private stopRequested = false;
   /** 插件自己启动的子进程（复用外部服务时为 null） */
@@ -413,7 +410,7 @@ export class ServiceManager {
    */
   private authToken: string | null = null;
   /**
-   * 复用外来实例的会话 Cookie（无令牌场景）：探测/健康探测/代理注入均使用；
+   * 复用外来实例的会话 Cookie（无令牌场景）：探测/代理注入均使用；
    * 由持久化存储加载并经探测验证后生效，随服务停止/目标变化清空（存储中的凭据另行管理）。
    */
   private sessionCookie: string | null = null;
@@ -588,6 +585,65 @@ export class ServiceManager {
     return this.op;
   }
 
+  /**
+   * 手动「重新连接/重试」：不因 state==='ready' 短路，强制重新探测当前目标。
+   * - 预探测结果会传入 doStart 复用（不再二次探测，避免两次探测结果漂移导致冲突）；
+   * - 目标仍存活（'dsh'）→ 复用（保留自有子进程的 owned 归属），doStart 内重建/复用代理；
+   * - 探测非 dsh 但本窗口自启子进程仍存活（child exit 事件未触发）→ 不杀不重启：
+   *   短间隔复探确认，仍非 dsh 则保留进程与当前状态（判死只以 child exit 为准，
+   *   高负载下探测超时绝不误杀仍存活的共享服务）；子进程真正退出由 exit 监听清 child，
+   *   届时再次 reconnect 才走 doStart 重新 spawn。
+   * - 探测非 dsh 且无自启子进程 → 由 doStart 完整重跑探测/复用/冲突决策/重新 spawn。
+   * 这是用户显式操作：清除端口冲突放弃记忆与令牌重试记录（与 restart 对齐）。
+   */
+  reconnect(): Promise<ServiceSnapshot> {
+    if (this.op) return this.op;
+    this.stopRequested = false; // 新一轮流程重置停止标志
+    this.conflictAbandoned = null; // 用户显式操作：清除放弃记忆，允许重新探测
+    this.conflictAbandonLogged = false;
+    this.lastTokenTried.clear(); // 手动重连允许重新尝试令牌
+    this.op = (async () => {
+      const probe = await this.probeTarget();
+      this.deps.log(`[process] 手动重连探测 ${this.opts.host}:${this.opts.port} → ${probe}`);
+      if (this.stopRequested) return this.getSnapshot();
+      if (probe !== 'dsh' && this.child) {
+        // 子进程引用还在 = exit 事件未触发（进程仍存活）：单次探测 down 可能是高负载超时，
+        // 不得据此杀进程。短间隔复探一次；期间若子进程退出（child 被清空）再交由 doStart 重启。
+        this.deps.log(`[process] 手动重连探测为 ${probe} 但自启子进程仍存活，${RECONNECT_RECHECK_DELAY_MS}ms 后复探确认（不杀进程）`);
+        await new Promise((r) => setTimeout(r, RECONNECT_RECHECK_DELAY_MS));
+        if (this.stopRequested) return this.getSnapshot();
+        if (this.child) {
+          const recheck = await this.probeTarget();
+          this.deps.log(`[process] 手动重连复探 ${this.opts.host}:${this.opts.port} → ${recheck}`);
+          if (this.stopRequested) return this.getSnapshot();
+          if (recheck !== 'dsh' && this.child) {
+            this.deps.log(`[process] 复探仍为 ${recheck} 但自启子进程仍存活：保留进程与当前状态，不杀不重启`);
+            return this.getSnapshot();
+          }
+          // 复探确认 dsh → 复用该结果；仍非 dsh 说明子进程已退出 → 重新探测后走完整启动流程
+          return recheck === 'dsh' ? this.doStart(0, recheck) : this.doStart();
+        }
+        // 复探间隔内子进程已退出（exit 监听已清 child）：重新探测后进入 doStart 重新 spawn
+        return this.doStart();
+      }
+      return this.doStart(0, probe);
+    })().finally(() => {
+      this.op = null;
+    });
+    return this.op;
+  }
+
+  /**
+   * 对当前目标做一次带凭据的探测：
+   * 自启实例令牌优先，其次 externalToken；无令牌时带上已生效的会话 Cookie（Cookie 复用实例，
+   * 否则会被判 dsh-unauthenticated 而错走冲突决策）。
+   */
+  private async probeTarget(): Promise<ProbeResult> {
+    const token = this.authToken ?? this.opts.externalToken ?? undefined;
+    const cookie = token ? undefined : this.sessionCookie ?? undefined;
+    return this.deps.probeService(this.opts.host, this.opts.port, this.opts.timeoutMs, token, cookie);
+  }
+
   /** 清除端口冲突放弃记忆（面板重连 / 显式重试时调用） */
   clearConflictAbandoned(): void {
     this.conflictAbandoned = null;
@@ -603,7 +659,6 @@ export class ServiceManager {
   async stop(): Promise<void> {
     await this.pruneDeadUsers();
     this.stopRequested = true;
-    this.clearHealthWatch(); // 复用外部服务时也要清掉健康探测定时器
     if (this.child) {
       await this.stopOwned();
     } else {
@@ -612,13 +667,12 @@ export class ServiceManager {
   }
 
   /**
-   * 复用的外来实例（含 Cookie 会话）脱钩：清健康探测/内存引用/代理并回 idle，注销使用者登记。
+   * 复用的外来实例（含 Cookie 会话）脱钩：清内存引用/代理并回 idle，注销使用者登记。
    * 持久化凭据（Cookie / owner 记录）保留——实例仍在运行，凭据下次启动验证后仍可复用。
    * stop() 的非 owned 分支与 stopSharedService() 的强停收尾共用。
    */
   private async detachReused(): Promise<void> {
     await this.unregisterSelf(); // 停止使用：从使用者注册表注销本窗口
-    this.clearHealthWatch();
     this.sessionCookie = null;
     await this.stopProxy(); // 复用外部服务也可能有代理（理论罕见，防泄漏）
     this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
@@ -683,7 +737,6 @@ export class ServiceManager {
       await this.detachReused();
       return 'gone';
     }
-    this.clearHealthWatch(); // 强停期间不让健康探测干扰状态流转
     this.set({ state: 'stopping' });
     try {
       await ext.stop(pid);
@@ -719,14 +772,13 @@ export class ServiceManager {
    * - 置 skipExitKill=true 且 sharedUseSignaled=true（父进程 exit 钩子据此跳过兜底杀——
    *   本窗口退出时其他窗口仍在用该服务，绝不能僵尸兜底把共享服务打掉）；
    * - **保留跨窗口 owner 记录**（其他窗口/最后退出者仍可据此定位并清理该进程）；
-   * - 注销本窗口的使用者登记、停健康探测、停代理、回 idle（owned=false）。
+   * - 注销本窗口的使用者登记、停代理、回 idle（owned=false）。
    */
   async handoverOwned(): Promise<void> {
     const authority = `${this.opts.host}:${this.opts.port}`;
     // 移交标志：exit 钩子兜底杀必须跳过（此时子进程仍存活且其他窗口在用）
     this.skipExitKill = true;
     this.sharedUseSignaled = true;
-    this.clearHealthWatch(); // 本窗口不再使用该服务，健康探测无意义
     this.sessionCookie = null; // 自启实例不走 Cookie 会话，防御性清空
     await this.stopProxy(); // 面板嵌入代理属本窗口资源：随脱钩销毁
     await this.unregisterSelf(); // 本窗口停止使用：注销使用者登记（其他窗口的登记保留）
@@ -845,8 +897,8 @@ export class ServiceManager {
       return;
     }
     if (this.child) {
-      // 最后使用者 & owner（含未就绪但子进程仍存活的路径——健康失联回 idle、启动/
-      // 等待中、启动超时 failed 等，统一按注册表协调，不再绕过注册表直接 stop 误杀）：
+      // 最后使用者 & owner（含未就绪但子进程仍存活的路径——启动/等待中、启动超时
+      // failed 等，统一按注册表协调，不再绕过注册表直接 stop 误杀）：
       // 延迟复查（吸收跨窗口 globalState 镜像同步延迟）再清理自启子进程。
       const recheck = await this.recheckUsersAfterDelay(authority);
       if (recheck !== 'alone') return; // 复查见他人 → 移交；读取失败 → 保守不杀（均已置标志并记日志）
@@ -911,7 +963,7 @@ export class ServiceManager {
   /**
    * 「断开面板」：仅停止本窗口的面板嵌入代理并清空快照 embedUrl。
    * 这是用户断开嵌入连接的资源侧动作，**绝不**触碰：后端进程（无论 owned 与否）、
-   * 子进程所有权（child/owned）、stopOnExit 与父进程退出钩子、健康探测——
+   * 子进程所有权（child/owned）、stopOnExit 与父进程退出钩子——
    * 服务状态保持 ready（后端仍在运行，其他窗口/面板不受影响）。
    * 幂等：代理未在运行时为空操作；已就绪的 url/owned 快照字段保持不变。
    */
@@ -930,7 +982,7 @@ export class ServiceManager {
    * - 无令牌且无 Cookie（旧版 dsh 直连模式）→ 无需代理，空操作；
    * - 服务未就绪 → 空操作（代理由启动流程在就绪时建立，此处交给 ensureRunning 语义）。
    * 服务就绪时同步刷新快照 url/embedUrl 并广播（面板据此恢复 iframe）。
-   * 不触碰子进程所有权、退出钩子与健康探测。
+   * 不触碰子进程所有权与退出钩子。
    */
   async ensureEmbed(): Promise<void> {
     await this.ensureProxy();
@@ -942,7 +994,6 @@ export class ServiceManager {
   /** 停掉自启子进程并回到 idle（顺带注销使用者登记；restart 先经此注销、就绪再登记） */
   private async stopOwned(): Promise<void> {
     await this.unregisterSelf(); // 停止使用：从使用者注册表注销本窗口
-    this.clearHealthWatch();
     await this.stopProxy(); // 代理随令牌一起销毁
     if (!this.child) {
       this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
@@ -964,13 +1015,12 @@ export class ServiceManager {
 
   /**
    * 进入就绪（所有就绪路径共用的收尾）：广播 ready 快照 →（自启路径）发布跨窗口 owner pid →
-   * 登记本窗口为服务使用者（注册表）→ 启动健康探测。
+   * 登记本窗口为服务使用者（注册表）。不启动周期健康探测——就绪后不再自动断开。
    */
   private async enterReady(owned: boolean, publishChildPid?: number): Promise<void> {
     this.set({ state: 'ready', url: this.url(), embedUrl: this.proxy?.url ?? null, owned });
     if (publishChildPid !== undefined) await this.publishOwnerPid(publishChildPid);
     await this.registerSelf();
-    this.startHealthWatch();
   }
 
   /**
@@ -980,8 +1030,10 @@ export class ServiceManager {
    *
    * @param portFallbackRounds 已发生的「崩溃后换端口重启」轮数（递归调用时递增；
    *                            达到上限后不再换端口，直接报启动崩溃，防止死循环）
+   * @param initialProbe 调用方（reconnect）已做过的预探测结果：复用为首次探测，
+   *                     避免两次探测结果漂移（如预探测 dsh、复探 down 导致无谓重启）
    */
-  private async doStart(portFallbackRounds = 0): Promise<ServiceSnapshot> {
+  private async doStart(portFallbackRounds = 0, initialProbe?: ProbeResult): Promise<ServiceSnapshot> {
     if (this.conflictAbandoned
       && this.conflictAbandoned.host === this.opts.host
       && this.conflictAbandoned.port === this.opts.port) {
@@ -992,24 +1044,32 @@ export class ServiceManager {
       this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
       return this.getSnapshot();    }
     let probe: ProbeResult;
+    let pendingProbe: ProbeResult | undefined = initialProbe;
     for (;;) {
       this.set({ state: 'detecting', error: null });
-      // 探测令牌：自启子进程解析出的令牌优先；未配置/未解析时用外部令牌（复用终端已启动的实例）
-      probe = await this.deps.probeService(
-        this.opts.host, this.opts.port, this.opts.timeoutMs,
-        this.authToken ?? this.opts.externalToken ?? undefined,
-      );
-      this.deps.log(`[process] 初始探测 ${this.opts.host}:${this.opts.port} → ${probe}（令牌：${this.authToken ? '自启实例令牌' : this.opts.externalToken ? 'externalToken' : '无'}）`);
+      if (pendingProbe !== undefined) {
+        probe = pendingProbe;
+        pendingProbe = undefined;
+        this.deps.log(`[process] 初始探测 ${this.opts.host}:${this.opts.port} → ${probe}（沿用调用方预探测结果）`);
+      } else {
+        // 探测令牌：自启子进程解析出的令牌优先；未配置/未解析时用外部令牌（复用终端已启动的实例）；
+        // 无令牌时带会话 Cookie（Cookie 复用实例）
+        probe = await this.probeTarget();
+        this.deps.log(`[process] 初始探测 ${this.opts.host}:${this.opts.port} → ${probe}（令牌：${this.authToken ? '自启实例令牌' : this.opts.externalToken ? 'externalToken' : '无'}）`);
+      }
       if (probe === 'dsh') {
         // 已有服务在跑：直接复用（外部实例需配置 externalToken 才能通过探测；自启实例走等待循环）
         if (this.stopRequested) return this.getSnapshot(); // 探测期间被叫停，不覆盖用户的停止意图
         // 保留已验证的内存令牌：宿主重启后 lastToken 阶梯连上时 authToken 已赋值，
         // 此处若用 externalToken 覆盖成 null 会导致 ensureProxy 无凭据跳过 → 401 白屏；
         // externalToken 场景不变（未配置时仍回退 null）
-        this.authToken = this.authToken ?? this.opts.externalToken ?? null;
-        this.sessionCookie = null; // 令牌复用：会话走令牌交换，不再使用旧 Cookie
+        const token = this.authToken ?? this.opts.externalToken ?? null;
+        this.authToken = token;
+        if (token) this.sessionCookie = null; // 令牌复用：会话走令牌交换，不再使用旧 Cookie；Cookie 复用则保留供代理预置
         await this.ensureProxy(); // 外部实例同样需要面板嵌入代理（webview 无 Cookie）
-        await this.enterReady(false); // 复用就绪：登记本窗口为使用者（含健康探测启动）
+        // 手动重连等场景下本窗口自启的子进程可能仍存活：保持 owned=true 并重新发布 owner pid
+        const stillOwned = this.child !== null;
+        await this.enterReady(stillOwned, stillOwned ? this.child?.pid : undefined);
         return this.getSnapshot();
       }
       if (probe === 'dsh-unauthenticated') {
@@ -1070,6 +1130,12 @@ export class ServiceManager {
     }
 
     // 启动子进程
+    // 决定 spawn 前必须处理旧 child：若本窗口仍持有未退出的子进程引用（如启动超时 failed 后
+    // 再次启动、探测漂移遗留），先安全停掉旧进程再 spawn，避免留下不受管的孤儿进程。
+    if (this.child) {
+      this.deps.log(`[process] 决定启动新进程前发现旧子进程引用仍在（pid=${this.child.pid ?? '?'}），先安全停止旧子进程`);
+      await this.stopOwned();
+    }
     if (this.stopRequested) return this.getSnapshot(); // 启动前被叫停
     this.set({ state: 'starting' });
     // Node 在 Windows 上对 .cmd 批处理文件带 cwd 参数 spawn 存在已知的同步抛 EINVAL
@@ -1339,7 +1405,7 @@ export class ServiceManager {
     }
     this.deps.log(`[process] 以持久化会话 Cookie 复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
     this.sessionCookie = cookie;
-    this.authToken = null; // 无令牌复用：健康探测/代理均走 Cookie 会话
+    this.authToken = null; // 无令牌复用：探测/代理均走 Cookie 会话
     await this.ensureProxy();
     await this.enterReady(false); // 复用就绪：登记本窗口为使用者
     return true;
@@ -1700,7 +1766,11 @@ export class ServiceManager {
     return kept;
   }
 
-  /** 就绪状态下子进程意外退出：回到 idle（面板据此显示"已断开"） */
+  /**
+   * 就绪状态下子进程意外退出：只清理内部状态（child/令牌/代理/owner 记录/使用者登记），
+   * 绝不把快照置 idle 或广播状态变化——界面（webview 的 iframe/DSH 页面）必须保留，
+   * 由 dsh web 自己的连接探测感知失联；只有用户手动断开/重连才改变界面。
+   */
   private handleUnexpectedExit(child: ChildProcessLike): void {
     if (this.child !== child) return; // 已被 stopOwned 接管或已替换
     this.child = null;
@@ -1709,45 +1779,8 @@ export class ServiceManager {
     void this.stopProxy(); // 代理随令牌一起销毁
     void this.clearOwnerPidIfMine(child.pid); // 子进程意外退出（含被其他窗口强停）：清跨窗口 owner 记录
     if (this.snapshot.state === 'ready') {
-      void this.unregisterSelf(); // 服务已死：本窗口不再使用，注销使用者登记
-      this.clearHealthWatch();
-      this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
+      void this.unregisterSelf(); // 服务已死：本窗口不再使用，注销使用者登记（内部状态，不触发界面重渲染）
     }
-  }
-
-  /** 就绪后周期探测：发现服务不再是 DSH 时回到 idle（面板据此显示"已断开"） */
-  private startHealthWatch(): void {
-    this.clearHealthWatch();
-    const interval = this.deps.healthIntervalMs ?? DEFAULT_HEALTH_INTERVAL_MS;
-    if (interval <= 0) return;
-    this.healthTimer = setInterval(() => {
-      // 健康探测必须携带访问令牌（或复用外来实例时的会话 Cookie）：
-      // 新版 dsh 未认证返回 401，会被误判为「服务失联」而回到 idle
-      void this.deps.probeService(
-        this.opts.host, this.opts.port, this.opts.timeoutMs,
-        this.authToken ?? undefined,
-        this.authToken === null ? this.sessionCookie ?? undefined : undefined,
-      ).then((result) => {
-        if (result !== 'dsh' && this.snapshot.state === 'ready') {
-          this.clearHealthWatch(); // 已回 idle，定时器自清理，不空转
-          void this.stopProxy(); // 服务失联：代理一并销毁
-          void this.unregisterSelf(); // 服务失联：本窗口停止使用，注销使用者登记
-          // 复用外来实例（Cookie 会话）失效：
-          // 仅 dsh-unauthenticated（401 明确拒绝）时清除持久化 Cookie；
-          // 'down'（超时/网络错误）或 'foreign' 属于瞬时失联，Cookie 大概率仍有效，
-          // 误删会导致宿主被回收重启后重连只能弹窗（凭据已不可逆地丢失）
-          if (!this.child && this.sessionCookie !== null) {
-            if (result === 'dsh-unauthenticated') {
-              this.sessionCookie = null;
-              void this.forgetSessionCookie();
-            } else {
-              this.deps.log(`[health] Cookie 复用失联但探测结果为 ${result}（瞬时失联），保留持久化凭据`);
-            }
-          }
-          this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
-        }
-      });
-    }, interval);
   }
 
   /**
@@ -1820,14 +1853,6 @@ export class ServiceManager {
     }
   }
 
-  /** 清除健康探测定时器 */
-  private clearHealthWatch(): void {
-    if (this.healthTimer) {
-      clearInterval(this.healthTimer);
-      this.healthTimer = null;
-    }
-  }
-
   /** 应用新配置；仅 host/port 变化且自启服务在跑时自动重启（其余项原地生效） */
   reconfigure(rawOpts: ManagerOptions): Promise<ServiceSnapshot> {
     // 与构造函数同款归一化（见 constructor 注释）：空串/纯空白 externalToken = 未配置。
@@ -1880,13 +1905,12 @@ export class ServiceManager {
 
   /** 清理：移除钩子与监听器（不杀子进程，停止由 stop() 决定）；
    * 仍有活跃子进程时保留父进程退出钩子，防止启动流程中被 dispose 后成孤儿。
-   * 证实无杀伤路径：dispose 只清健康定时器/嵌入代理/监听器与（无子进程时的）exit
+   * 证实无杀伤路径：dispose 只清嵌入代理/监听器与（无子进程时的）exit
    * 钩子，绝不调用 stop/kill——移交场景（child 存活 + skipExitKill=true）deactivate
    * 尾部调用本方法后，子进程由保留的 exit 钩子按 skipExitKill/sharedUseSignaled 决策。 */
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.clearHealthWatch();
     void this.stopProxy();
     if (!this.child) process.removeListener('exit', this.parentExitHook);
     this.listeners.clear();
