@@ -7,7 +7,8 @@ import { initI18n, t } from './i18n';
 import { readConfig, normalizeExternalToken, type DshConfig } from './config';
 import { probeService } from './service/detect';
 import { createProcessRunner, findInPath, resolveLoginShellPath, mergePath, findInPathPosix, scanCommonDshLocations, defaultExecSync, type ResolveResult } from './service/process';
-import { ServiceManager, type ManagerOptions, type SessionCookieStore, type LastTokenStore, type OwnerPidStore, type UsersStore, type UsersRecord } from './service/manager';
+import { ServiceManager, type ManagerOptions, type SessionCookieStore, type LastTokenStore, type OwnerPidStore } from './service/manager';
+import { FileUsersLeaseStore } from './service/users-leases';
 import { DshPanelProvider } from './panel/provider';
 import { StatusBarController } from './statusbar';
 import { resolveWorkspaceRoot } from './workspaceRoot';
@@ -218,9 +219,11 @@ export function activate(context: vscode.ExtensionContext): void {
     bundledBridgeVersion = typeof pkg.version === 'string' ? pkg.version : undefined;
   } catch { bundledBridgeVersion = undefined; }
 
+  // DSH 用户目录：$DSH_HOME 优先，缺省 ~/.dsh（桥接安装、租约、工作区注册表共用一个解析）
+  const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');
   /** 桥接安装参数（dshHome / bridgeSourceDir 全插件共用，避免三处重复拼接；Windows 装配第三安装目标） */
   const installOpts = {
-    dshHome: process.env.DSH_HOME ?? join(homedir(), '.dsh'),
+    dshHome,
     bridgeSourceDir: join(__dirname, 'bridge-client'),
     fs: createNodeFs(),
     npmGlobalNodeModules: resolveNpmGlobalNodeModules(config),
@@ -545,24 +548,13 @@ export function activate(context: vscode.ExtensionContext): void {
     },
   };
 
-  /** globalState 键：使用中窗口注册表（键形仿 dsh.ownerPid@host:port） */
-  const usersKey = (host: string, port: number): string => `dsh.users@${host}:${port}`;
   /**
-   * 使用中窗口（扩展宿主 pid）注册表存取（用户级 globalState 共享）：
-   * 窗口在 manager 进入 ready（连接服务，含自启就绪与复用就绪）时登记、停止使用/退出时注销；
-   * 窗口退出清理（releaseOnExit）据此判定是否「最后一个使用者」——最后使用者退出才自动清理
-   * 服务进程（复用 dsh.stopOnExit 语义：true=最后使用者退出才清理；false=永不自动清理）。
-   * 本窗口 pid 由 manager 侧取 process.pid（=本窗口扩展宿主进程），此处只管存储。
+   * 使用中窗口注册表（共享文件租约）：<dshHome>/data/dsh-vscode/users/<selfId>.json。
+   * RSCode/Bun 下 globalState 不保证跨窗口即时共享、且多窗口可能共用同一扩展宿主 pid，
+   * 故改用共享 DSH_HOME 下的独立租约文件：每窗口只写自己的文件 + 心跳续期，
+   * 计数扫描目录并按 selfId 排除自己、按心跳 TTL 清理崩溃残留。
    */
-  const usersStore: UsersStore = {
-    load: (host, port) => context.globalState.get<UsersRecord>(usersKey(host, port)) ?? null,
-    save: async (host, port, record) => {
-      await context.globalState.update(usersKey(host, port), record);
-    },
-    clear: async (host, port) => {
-      await context.globalState.update(usersKey(host, port), undefined);
-    },
-  };
+  const usersLeases = new FileUsersLeaseStore({ dir: join(dshHome, 'data', 'dsh-vscode', 'users') });
 
   /** globalState 键：持久化 DSH localStorage 快照（dsh.forge-viewed.v1.* 键值对） */
   const storageSyncKey = 'dsh.storageSync';
@@ -610,7 +602,7 @@ export function activate(context: vscode.ExtensionContext): void {
     cookieStore,
     lastTokenStore,
     ownerStore,
-    usersStore,
+    usersLeases,
     storageSnapshotGetter: () => storageSyncStore.load(),
     // 复用窗口「停止服务」遇到「另一窗口启动的共享服务」时的决策对话框（modal 三选一，
     // 强停前再弹一次红色二次确认；仅 dsh.stop 命令路径会触发，deactivate 的 stop() 绝不弹窗）
@@ -771,8 +763,6 @@ export function activate(context: vscode.ExtensionContext): void {
     asExternalUri: async (uri) => await vscode.env.asExternalUri(vscode.Uri.parse(uri.toString())),
   });
 
-  // DSH 用户目录：$DSH_HOME 优先，缺省 ~/.dsh（与 installOpts 的解析保持一致）
-  const dshHome = process.env.DSH_HOME ?? join(homedir(), '.dsh');
   // DSH 各会话 cwd 缓存（v0.3.25）：文件链接相对路径的首选解析基准。
   // DSH 原生 `openFile` 以「该会话的 cwd」为基准（fileAddressFor(sessionId, cwd, path)），
   // 但扩展原先只有「VS Code 工作区根」一个 base —— 当 DSH 会话开在别的仓库/工作空间

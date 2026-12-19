@@ -1,3 +1,12 @@
+## [99.0.10] - 2026-12-19
+
+### 修复（多窗口「停止服务」计数误判）
+
+- **窗口身份与计数改用共享文件租约**：RSCode（Bun 扩展宿主）下 `globalState` 不保证跨窗口即时共享、且多窗口可能共用同一扩展宿主 pid，导致 A/B 都连同一 DSH 时 owner 窗口点「停止服务」被误判为「无其他使用者」而直接停止。现每个窗口生成独立 `selfId`（随机 UUID），在 `<DSH_HOME>/data/dsh-vscode/users/<selfId>.json` 写独立租约并每 12s 心跳（timer unref）；计数扫描目录、按 `selfId` 排除自己、按 60s 心跳 TTL 清理崩溃残留，不再依赖 `globalState` 或 `process.pid` 作窗口身份。`selfPid` 仅保留 owner/停止进程语义。
+- 租约目录/文件读取失败返回「不确定」→ owner 停止与退出清理维持保守移交（宁留孤儿不误杀）；单条损坏记录按损坏项剔除；`dispose`/`unregisterSelf` best effort 清理自身租约与心跳定时器。
+- `manager.ts` 新增可注入 `usersLeases`/`selfId`/`clock`/`leaseHeartbeatMs`（旧 `usersStore` 仅作旧装配/单测兼容）。
+- 桥接版本随扩展版本同步 bump 至 99.0.10（`bridge-client/package.json` 与 `client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.9] - 2026-12-19
 
 ### 修复（启动期加固）

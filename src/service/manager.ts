@@ -1,5 +1,6 @@
 // src/service/manager.ts — 服务管理器：状态机编排探测/启动/等待/停止
 // 纯模块：不依赖 vscode；探测与进程管理均通过依赖注入，便于单测。
+import { randomUUID } from 'node:crypto';
 import { findFreePort, PORT_FALLBACK_ATTEMPTS, type ProbeResult } from './detect';
 import {
   isProcessAlive,
@@ -155,13 +156,31 @@ export interface ManagerDeps {
   /**
    * 使用中窗口注册表（跨窗口共享服务的使用者计数；缺省不注入 → 不登记不协调，
    * 退出清理降级为旧行为——owner 窗口退出即杀自启子进程）。
+   *
+   * 仅作旧装配/单测兼容；生产（RSCode/Bun）请注入 `usersLeases`（共享文件租约），
+   * 不依赖 globalState 跨窗口共享，也不依赖 process.pid 作窗口身份。
    */
   usersStore?: UsersStore;
   /**
-   * 本窗口扩展宿主 pid（使用者注册表登记/注销用；缺省 process.pid；
+   * 共享文件租约式使用者登记（推荐；与 usersStore 同时注入时本项优先）。
+   * 每个窗口一个独立 lease 文件（自身心跳刷新、互不 read-modify-write），
+   * 计数按 selfId 排除自己、按心跳 TTL 清理崩溃残留。实现见 service/users-leases.ts。
+   */
+  usersLeases?: UsersLeaseStore;
+  /**
+   * 本窗口唯一身份（使用者计数用；缺省随机 UUID，管理器实例生命周期内稳定）。
+   * 不依赖 process.pid：RSCode/Bun 多窗口可能共用同一扩展宿主 pid。
+   */
+  selfId?: string;
+  /**
+   * 本窗口扩展宿主 pid（owner/停止进程语义仍用它；缺省 process.pid；
    * 单测注入不同值模拟多窗口）。
    */
   selfPid?: number;
+  /** 租约心跳间隔（毫秒，默认 12000；≤0 关闭心跳，仅登记一次） */
+  leaseHeartbeatMs?: number;
+  /** 时钟（毫秒；单测注入控制心跳/TTL） */
+  clock?: () => number;
   /**
    * 同步持久日志出口（默认 console.log → 扩展宿主 exthost 日志文件，窗口关闭后仍可查）。
    * 退出路径（releaseOnExit / 使用者注册表读写 / exit 钩子）的关键分支除 deps.log 外
@@ -275,6 +294,32 @@ export interface OwnerPidStore {
   load(host: string, port: number): number | null | Promise<number | null>;
   save(host: string, port: number, pid: number): void | Promise<void>;
   clear(host: string, port: number): void | Promise<void>;
+}
+
+/** 共享文件租约中的单个窗口登记（每个窗口只写自己的文件，杜绝并发 read-modify-write） */
+export interface UsersLease {
+  /** 窗口身份（随机 UUID；同一管理器实例内稳定） */
+  id: string;
+  /** 扩展宿主 pid（仅诊断/停止进程语义，不参与窗口去重） */
+  pid: number;
+  /** 首次登记时间（毫秒） */
+  startedAt: number;
+  /** 最近心跳时间（毫秒）；超过 TTL 视为失效 */
+  heartbeatAt: number;
+}
+
+/**
+ * 共享文件租约存取（租约目录由扩展按 DSH_HOME 解析后注入）。
+ * - write：写入/刷新自己的 lease 文件（原子替换），失败抛错；
+ * - remove：删除自己的 lease 文件（不存在则忽略）；
+ * - list：扫描租约目录，返回**未过期**的有效 lease；目录/文件读取失败返回 null
+ *   （调用方按「不确定」保守处理，绝不当作 0 个其他窗口）；无法解析的单条记录
+ *   视为损坏项剔除。
+ */
+export interface UsersLeaseStore {
+  list(): Promise<UsersLease[] | null>;
+  write(lease: UsersLease): Promise<void>;
+  remove(id: string): Promise<void>;
 }
 
 /** 使用者注册表记录：正在使用该 dsh 服务的窗口（扩展宿主）pid 列表（去重） */
@@ -481,6 +526,12 @@ export class ServiceManager {
    * 记录失效清理自愈），绝不误杀其他窗口正在使用的共享服务。
    */
   private sharedUseSignaled = false;
+  /** 本窗口唯一身份（租约登记/计数用；管理器实例生命周期内稳定，不依赖 process.pid） */
+  private readonly selfId: string;
+  /** 租约首次登记时间（同一实例重复 ready 保持不变；注销后重新登记重置） */
+  private leaseStartedAt: number | null = null;
+  /** 租约心跳定时器（unref，不阻塞进程/测试退出） */
+  private leaseHeartbeatTimer: NodeJS.Timeout | null = null;
   /** 父进程退出时杀掉子进程，防止僵尸（stopOnExit=false 时移除）；按使用者注册表移交后跳过 */
   private parentExitHook = (): void => {
     this.exitKillDecision('process-exit');
@@ -537,7 +588,18 @@ export class ServiceManager {
       this.opts = { ...opts, externalToken: undefined };
     }
     this.originalPort = opts.port;
+    this.selfId = deps.selfId ?? randomUUID();
     process.once('exit', this.parentExitHook);
+  }
+
+  /** 当前时钟（毫秒；单测可注入控制心跳/TTL） */
+  private now(): number {
+    return this.deps.clock ? this.deps.clock() : Date.now();
+  }
+
+  /** 本窗口扩展宿主 pid（owner/停止进程语义；窗口计数请用 selfId） */
+  private selfPidValue(): number {
+    return this.deps.selfPid ?? process.pid;
   }
 
   /** 当前状态快照（副本，防外部篡改） */
@@ -821,7 +883,8 @@ export class ServiceManager {
   async countOtherLiveUsers(): Promise<number[] | null> {
     const others = await this.pruneDeadUsers();
     if (others === null) return null;
-    const selfPid = this.deps.selfPid ?? process.pid;
+    if (this.deps.usersLeases) return others; // 租约路径：pruneDeadUsers 已按 selfId 排除自己
+    const selfPid = this.selfPidValue();
     // 防御：pruneDeadUsers 已排除自己；万一将来实现变化，此处再过滤一次，避免把
     // 本窗口算成「其他使用者」（否则 owner 点 Stop 会被自己的登记骗出一个弹窗）。
     return others.filter((pid) => pid !== selfPid);
@@ -933,7 +996,7 @@ export class ServiceManager {
       await this.unregisterSelf();
       return;
     }
-    if (!this.deps.usersStore) {
+    if (!this.deps.usersStore && !this.deps.usersLeases) {
       // 旧装配：无注册表无法协调 → 维持旧行为（退出即停自启/启动中的进程）
       this.persistLog(`[exit] ${authority} 未注入使用者注册表（旧装配）：退出清理走旧行为（停本窗口自启/启动中的进程）`);
       await this.stop();
@@ -1772,13 +1835,33 @@ export class ServiceManager {
   //    其他窗口在使用该服务。所有读写都 try/catch 记日志，绝不抛出（注册表只是协调手段，
   //    存取失败仅降级为旧行为，不得中断启动/停止流程）——
 
-  /** 登记本窗口为服务使用者（进入 ready 时；未注入存储则跳过；重复登记去重） */
+  /** 登记本窗口为服务使用者（进入 ready 时；未注入存储则跳过；重复登记幂等） */
   private async registerSelf(): Promise<void> {
+    const authority = `${this.opts.host}:${this.opts.port}`;
+    const leases = this.deps.usersLeases;
+    if (leases) {
+      const now = this.now();
+      if (this.leaseStartedAt === null) this.leaseStartedAt = now;
+      try {
+        await leases.write({
+          id: this.selfId,
+          pid: this.selfPidValue(),
+          startedAt: this.leaseStartedAt,
+          heartbeatAt: now,
+        });
+        this.sharedUseSignaled = true; // F5：本会话已成为注册表参与者（共享使用迹象）
+        this.startLeaseHeartbeat();
+        const live = await leases.list();
+        this.persistLog(`[users] ${authority} 本窗口登记为服务使用者（window=${this.selfId} pid=${this.selfPidValue()}，现存 ${live === null ? '未知' : `${live.length}`} 个窗口）`);
+      } catch (err) {
+        this.persistLog(`[users] ${authority} 登记服务使用者失败（window=${this.selfId} pid=${this.selfPidValue()}）: ${String(err)}`);
+      }
+      return;
+    }
     const store = this.deps.usersStore;
     if (!store) return;
     await this.pruneDeadUsers();
-    const selfPid = this.deps.selfPid ?? process.pid;
-    const authority = `${this.opts.host}:${this.opts.port}`;
+    const selfPid = this.selfPidValue();
     try {
       const record = await store.load(this.opts.host, this.opts.port);
       const list = Array.isArray(record?.extPids) ? record.extPids : [];
@@ -1792,12 +1875,56 @@ export class ServiceManager {
     }
   }
 
+  /** 启动租约心跳（幂等；间隔来自 deps.leaseHeartbeatMs，默认 12s；≤0 关闭） */
+  private startLeaseHeartbeat(): void {
+    const leases = this.deps.usersLeases;
+    if (!leases || this.leaseHeartbeatTimer) return;
+    const intervalMs = this.deps.leaseHeartbeatMs ?? 12000;
+    if (intervalMs <= 0) return;
+    const timer = setInterval(() => {
+      if (this.disposed) return;
+      const now = this.now();
+      void leases
+        .write({
+          id: this.selfId,
+          pid: this.selfPidValue(),
+          startedAt: this.leaseStartedAt ?? now,
+          heartbeatAt: now,
+        })
+        .catch((err) => {
+          this.persistLog(`[users] ${this.opts.host}:${this.opts.port} 租约心跳失败（window=${this.selfId}）: ${String(err)}`);
+        });
+    }, intervalMs);
+    timer.unref?.();
+    this.leaseHeartbeatTimer = timer;
+  }
+
+  /** 停止租约心跳（幂等） */
+  private stopLeaseHeartbeat(): void {
+    if (!this.leaseHeartbeatTimer) return;
+    clearInterval(this.leaseHeartbeatTimer);
+    this.leaseHeartbeatTimer = null;
+  }
+
   /** 注销本窗口（停止使用/退出时；未登记过则不动注册表；清空后删除键） */
   private async unregisterSelf(): Promise<void> {
+    const authority = `${this.opts.host}:${this.opts.port}`;
+    this.stopLeaseHeartbeat();
+    const leases = this.deps.usersLeases;
+    if (leases) {
+      try {
+        await leases.remove(this.selfId);
+        this.leaseStartedAt = null;
+        const live = await leases.list();
+        this.persistLog(`[users] ${authority} 本窗口注销服务使用者（window=${this.selfId}${live !== null && live.length > 0 ? `，剩余 ${live.length} 个窗口` : '，无剩余使用者或未知'}）`);
+      } catch (err) {
+        this.persistLog(`[users] ${authority} 注销服务使用者失败（window=${this.selfId}）: ${String(err)}（残留由心跳 TTL 清理）`);
+      }
+      return;
+    }
     const store = this.deps.usersStore;
     if (!store) return;
-    const selfPid = this.deps.selfPid ?? process.pid;
-    const authority = `${this.opts.host}:${this.opts.port}`;
+    const selfPid = this.selfPidValue();
     try {
       const record = await store.load(this.opts.host, this.opts.port);
       const list = Array.isArray(record?.extPids) ? record.extPids : [];
@@ -1827,9 +1954,27 @@ export class ServiceManager {
    * 残留条目由后续窗口的 prune 死 pid 过滤自愈。
    */
   private async pruneDeadUsers(): Promise<number[] | null> {
+    const leases = this.deps.usersLeases;
+    if (leases) {
+      const authority = `${this.opts.host}:${this.opts.port}`;
+      let live: UsersLease[] | null;
+      try {
+        live = await leases.list();
+      } catch (err) {
+        this.persistLog(`[users] ${authority} 租约目录读取失败: ${String(err)}`);
+        return null;
+      }
+      if (live === null) {
+        this.persistLog(`[users] ${authority} 租约目录读取失败：无法确认其他使用者`);
+        return null;
+      }
+      const others = live.filter((lease) => lease.id !== this.selfId);
+      if (others.length > 0) this.sharedUseSignaled = true; // F5：本会话曾见过其他存活使用者
+      return others.map((lease) => lease.pid);
+    }
     const store = this.deps.usersStore;
     if (!store) return [];
-    const selfPid = this.deps.selfPid ?? process.pid;
+    const selfPid = this.selfPidValue();
     const authority = `${this.opts.host}:${this.opts.port}`;
     const ext = this.deps.externalProcess ?? defaultExternalProcess;
     let list: number[];
@@ -2025,6 +2170,12 @@ export class ServiceManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.stopLeaseHeartbeat();
+    // best effort：清掉本窗口租约，避免管理器销毁后残留（deactivate 已先 releaseOnExit 注销过，幂等）
+    const leases = this.deps.usersLeases;
+    if (leases) {
+      void leases.remove(this.selfId).catch(() => { /* 尽力而为 */ });
+    }
     void this.stopProxy();
     if (!this.child) process.removeListener('exit', this.parentExitHook);
     this.listeners.clear();

@@ -2895,3 +2895,155 @@ test('捕获启动令牌后首次建代理带短宽限：宽限内不启动，�
   await p;
   h.manager.dispose();
 });
+
+// —— 共享文件租约（99.0.10）：不依赖 globalState 跨窗口共享、也不依赖 process.pid 作窗口身份 ——
+// 每个窗口一个 <selfId>.json，心跳续期；计数按 selfId 排除自己、按心跳 TTL 清理崩溃残留。
+
+import { mkdtemp, mkdir, writeFile, rm, readdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FileUsersLeaseStore } from '../src/service/users-leases';
+
+async function makeLeaseDir(): Promise<string> {
+  return await mkdtemp(join(tmpdir(), 'dsh-users-'));
+}
+
+test('租约：同一 process.pid 的两个窗口（不同 selfId）→ 计数 2，owner 停止走 askStopOwned 弹窗', async () => {
+  const dir = await makeLeaseDir();
+  const askCalls: OwnedStopAskInfo[] = [];
+  const leases = new FileUsersLeaseStore({ dir });
+  const shared = { usersLeases: leases, selfPid: 7777, leaseHeartbeatMs: 0 };
+  const a = makeHarness(undefined, {
+    ...shared,
+    selfId: 'win-a',
+    askStopOwned: async (info) => { askCalls.push(info); return 'cancel'; },
+  });
+  const b = makeHarness(undefined, { ...shared, selfId: 'win-b' });
+  await bootOwned(a);
+  await bootReuse(b);
+  const others = await a.manager.countOtherLiveUsers();
+  assert.equal(others?.length, 1, '同一 pid 的另一窗口必须被计为 1 个其他使用者');
+  assert.deepEqual(others, [7777]);
+  const outcome = await a.manager.stopOwnedService();
+  assert.equal(outcome, 'cancel');
+  assert.equal(askCalls.length, 1, '有其他窗口在用时 owner 停止必须弹窗');
+  assert.equal(askCalls[0].othersCount, 1);
+  assert.deepEqual(askCalls[0].pids, [7777]);
+  await a.manager.stop();
+  a.manager.dispose();
+  b.manager.dispose();
+  assert.deepEqual(await leases.list(), [], 'dispose 应清理各自租约');
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('租约：心跳续期保留存活窗口，超过 TTL 的崩溃残留被 prune', async () => {
+  const dir = await makeLeaseDir();
+  let now = 1_000;
+  const leases = new FileUsersLeaseStore({ dir, ttlMs: 1_000, now: () => now });
+  await leases.write({ id: 'alive', pid: 1, startedAt: now, heartbeatAt: now });
+  await leases.write({ id: 'crash', pid: 2, startedAt: now, heartbeatAt: now });
+  now = 1_500;
+  // alive 心跳续期；crash 心跳停滞
+  await leases.write({ id: 'alive', pid: 1, startedAt: 1_000, heartbeatAt: now });
+  now = 2_200; // 距 crash 心跳 1.2s > TTL；距 alive 0.7s
+  const live = await leases.list();
+  assert.deepEqual(live?.map((l) => l.id), ['alive']);
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('租约：manager 心跳定时器续期，窗口不会被自己/他人误 prune', async () => {
+  const dir = await makeLeaseDir();
+  let now = 10_000;
+  const leases = new FileUsersLeaseStore({ dir, ttlMs: 1_000, now: () => now });
+  const h = makeHarness(undefined, {
+    usersLeases: leases,
+    selfId: 'win-hb',
+    leaseHeartbeatMs: 10,
+    clock: () => now,
+  });
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  for (let i = 0; i < 3; i += 1) {
+    now += 1_500; // 超过 TTL
+    await new Promise((r) => setTimeout(r, 30)); // 等真实心跳定时器触发
+  }
+  const live = await leases.list();
+  assert.deepEqual(live?.map((l) => l.id), ['win-hb'], '心跳续期后租约仍有效');
+  await h.manager.stop();
+  h.manager.dispose();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('租约：目录不可读 → countOtherLiveUsers 返回 null、owner 停止保守移交不杀', async () => {
+  const base = await makeLeaseDir();
+  const blocker = join(base, 'not-a-dir');
+  await writeFile(blocker, 'x', 'utf8'); // 让 <blocker>/users 的 readdir 报 ENOTDIR
+  const leases = new FileUsersLeaseStore({ dir: join(blocker, 'users') });
+  const h = makeHarness(undefined, { usersLeases: leases, selfId: 'win-bad', leaseHeartbeatMs: 0 });
+  await bootOwned(h);
+  assert.equal(await h.manager.countOtherLiveUsers(), null, '读取失败必须返回 null（不确定）');
+  const outcome = await h.manager.stopOwnedService();
+  assert.equal(outcome, 'unknown', '不确定时保守移交（不直接杀）');
+  assert.equal(h.child?.killed.length ?? 0, 0, '不得 kill 自启子进程');
+  await h.manager.stop();
+  h.manager.dispose();
+  await rm(base, { recursive: true, force: true });
+});
+
+test('租约：unregister 后自身文件不残留、他人计数下降；损坏文件被剔除', async () => {
+  const dir = await makeLeaseDir();
+  const leases = new FileUsersLeaseStore({ dir });
+  const shared = { usersLeases: leases, leaseHeartbeatMs: 0 };
+  const a = makeHarness(undefined, { ...shared, selfId: 'win-a' });
+  const b = makeHarness(undefined, { ...shared, selfId: 'win-b' });
+  await bootReuse(a);
+  await bootReuse(b);
+  assert.equal((await a.manager.countOtherLiveUsers())?.length, 1);
+  await b.manager.stop(); // unregisterSelf
+  assert.deepEqual((await leases.list())?.map((l) => l.id), ['win-a']);
+  assert.equal((await a.manager.countOtherLiveUsers())?.length, 0);
+  // 损坏文件：不能解析的记录按损坏项剔除，不影响有效租约
+  await writeFile(join(dir, 'broken.json'), '{not-json', 'utf8');
+  assert.deepEqual((await leases.list())?.map((l) => l.id), ['win-a']);
+  await a.manager.stop();
+  a.manager.dispose();
+  b.manager.dispose();
+  assert.deepEqual(await leases.list(), []);
+  assert.deepEqual(await readdir(dir), [], '租约目录不应残留自身/损坏文件');
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('租约：releaseOnExit 走多窗口协议（仅注入租赁、不注入 usersStore）——owner 先退出移交，最后使用者清理', async () => {
+  const dir = await makeLeaseDir();
+  const leases = new FileUsersLeaseStore({ dir });
+  const extKills: number[] = [];
+  const ownerJar = new Map<string, number>();
+  const shared = {
+    usersLeases: leases,
+    leaseHeartbeatMs: 0,
+    ownerStore: {
+      load: (host: string, port: number) => ownerJar.get(`${host}:${port}`) ?? null,
+      save: (host: string, port: number, pid: number) => { ownerJar.set(`${host}:${port}`, pid); },
+      clear: (host: string, port: number) => { ownerJar.delete(`${host}:${port}`); },
+    },
+    externalProcess: {
+      isAlive: () => true,
+      stop: async (pid: number) => { extKills.push(pid); },
+    },
+    usersStore: undefined,
+  };
+  const a = makeHarness(undefined, { ...shared, selfId: 'win-a' });
+  const b = makeHarness(undefined, { ...shared, selfId: 'win-b' });
+  await bootOwned(a);
+  await bootReuse(b);
+  await a.manager.releaseOnExit(true);
+  assert.deepEqual(extKills, [], 'owner 先退出不得 kill 共享服务');
+  assert.equal(a.manager.isExitKillSkipped(), true, '应置移交标志');
+  assert.equal(ownerJar.get('127.0.0.1:3080'), 1234, 'owner 记录保留');
+  await b.manager.releaseOnExit(true);
+  assert.deepEqual(extKills, [1234], '最后使用者退出按 owner 记录清理');
+  await a.manager.stop();
+  a.manager.dispose();
+  b.manager.dispose();
+  await rm(dir, { recursive: true, force: true });
+});
