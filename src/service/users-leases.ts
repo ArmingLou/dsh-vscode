@@ -24,6 +24,7 @@ interface LeaseFileShape {
   pid?: unknown;
   startedAt?: unknown;
   heartbeatAt?: unknown;
+  authority?: unknown;
 }
 
 /** 校验并归一化租约文件内容；无法识别返回 null（视为损坏项） */
@@ -41,7 +42,10 @@ function parseLease(raw: string): UsersLease | null {
   const startedAt = typeof value.startedAt === 'number' && Number.isFinite(value.startedAt)
     ? value.startedAt
     : value.heartbeatAt;
-  return { id: value.id, pid: value.pid, startedAt, heartbeatAt: value.heartbeatAt };
+  const authority = typeof value.authority === 'string' && value.authority.length > 0
+    ? value.authority
+    : undefined;
+  return { id: value.id, pid: value.pid, startedAt, heartbeatAt: value.heartbeatAt, authority };
 }
 
 /** 是否 ENOENT（目录/文件不存在） */

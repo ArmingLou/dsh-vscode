@@ -313,6 +313,12 @@ export interface UsersLease {
   startedAt: number;
   /** 最近心跳时间（毫秒）；超过 TTL 视为失效 */
   heartbeatAt: number;
+  /**
+   * 本窗口实际连接的 DSH 服务 authority（规范化 host:port）。
+   * 在线计数按此隔离：只有同一 authority 的租约才算彼此的「其他使用者」。
+   * 旧版（99.0.10/99.0.11）租约无该字段，读取后不参与任何 authority 的计数（按 TTL 自然淘汰）。
+   */
+  authority?: string;
 }
 
 /**
@@ -482,6 +488,16 @@ const defaultExternalProcess = {
 const defaultFindListenerPid = (host: string, port: number): number | null =>
   findListenerPid(host, port);
 
+/**
+ * 规范化 DSH 服务 authority（host:port），用作共享租约的隔离键：IPv6 字面量加方括号，
+ * 避免 `::1:3080` 之类的歧义（`[::1]:3080`）。同一端口多窗口共享计数；不同端口互不影响。
+ */
+function leaseAuthorityOf(host: string, port: number): string {
+  const h = host.trim();
+  const wrapped = h.includes(':') && !(h.startsWith('[') && h.endsWith(']')) ? `[${h}]` : h;
+  return `${wrapped}:${port}`;
+}
+
 /** resolvePortConflict 的内部结果（manager 私有流转，不对外） */
 export type PortConflictResolution =
   | { outcome: 'reused' }    // 已以用户令牌复用进入 ready
@@ -626,6 +642,11 @@ export class ServiceManager {
   /** 本窗口扩展宿主 pid（owner/停止进程语义；窗口计数请用 selfId） */
   private selfPidValue(): number {
     return this.deps.selfPid ?? process.pid;
+  }
+
+  /** 本窗口当前实际连接的 DSH 服务 authority（opts.port 已含运行时 fallback；租约隔离键） */
+  private leaseAuthority(): string {
+    return leaseAuthorityOf(this.opts.host, this.opts.port);
   }
 
   /** 当前状态快照（副本，防外部篡改） */
@@ -963,7 +984,7 @@ export class ServiceManager {
   async countOtherLiveUsers(): Promise<number[] | null> {
     const others = await this.pruneDeadUsers();
     if (others === null) return null;
-    if (this.deps.usersLeases) return others; // 租约路径：pruneDeadUsers 已按 selfId 排除自己
+    if (this.deps.usersLeases) return others; // 租约路径：pruneDeadUsers 已按 selfId + 当前 authority 过滤
     const selfPid = this.selfPidValue();
     // 防御：pruneDeadUsers 已排除自己；万一将来实现变化，此处再过滤一次，避免把
     // 本窗口算成「其他使用者」（否则 owner 点 Stop 会被自己的登记骗出一个弹窗）。
@@ -1928,6 +1949,7 @@ export class ServiceManager {
           pid: this.selfPidValue(),
           startedAt: this.leaseStartedAt,
           heartbeatAt: now,
+          authority: this.leaseAuthority(),
         });
         this.sharedUseSignaled = true; // F5：本会话已成为注册表参与者（共享使用迹象）
         this.startLeaseHeartbeat();
@@ -1970,6 +1992,7 @@ export class ServiceManager {
           pid: this.selfPidValue(),
           startedAt: this.leaseStartedAt ?? now,
           heartbeatAt: now,
+          authority: this.leaseAuthority(),
         })
         .catch((err) => {
           this.persistLog(`[users] ${this.opts.host}:${this.opts.port} 租约心跳失败（window=${this.selfId}）: ${String(err)}`);
@@ -2048,7 +2071,12 @@ export class ServiceManager {
         this.persistLog(`[users] ${authority} 租约目录读取失败：无法确认其他使用者`);
         return null;
       }
-      const others = live.filter((lease) => lease.id !== this.selfId);
+      // 按当前窗口实际连接的 authority 隔离：不同端口（如 3080/3081）互不计入；
+      // 旧版无 authority 的租约无法判定归属 → 不参与本 authority 计数（按 TTL 自然淘汰）。
+      const authorityKey = this.leaseAuthority();
+      const others = live.filter(
+        (lease) => lease.id !== this.selfId && lease.authority === authorityKey,
+      );
       if (others.length > 0) this.sharedUseSignaled = true; // F5：本会话曾见过其他存活使用者
       return others.map((lease) => lease.pid);
     }

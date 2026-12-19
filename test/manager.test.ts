@@ -3172,3 +3172,80 @@ test('租约：releaseOnExit 走多窗口协议（仅注入租赁、不注入 us
   b.manager.dispose();
   await rm(dir, { recursive: true, force: true });
 });
+
+test('租约：不同 authority（3080 vs 3081）互不计入，owner 停止不弹窗直接停、各自 releaseOnExit 正确', async () => {
+  const dir = await makeLeaseDir();
+  const askCalls: OwnedStopAskInfo[] = [];
+  const leases = new FileUsersLeaseStore({ dir });
+  const shared = { usersLeases: leases, leaseHeartbeatMs: 0 };
+  const a = makeHarness(undefined, {
+    ...shared,
+    selfId: 'win-a',
+    selfPid: 8101,
+    askStopOwned: async (info) => { askCalls.push(info); return 'cancel'; },
+  });
+  const b = makeHarness({ port: 3081 }, { ...shared, selfId: 'win-b', selfPid: 8102 });
+  await bootOwned(a);   // a 在 127.0.0.1:3080
+  await bootReuse(b);   // b 在 127.0.0.1:3081（同一 DSH_HOME 目录）
+  assert.equal((await a.manager.countOtherLiveUsers())?.length, 0, '不同端口不得被计为其他使用者');
+  assert.equal((await b.manager.countOtherLiveUsers())?.length, 0, '不同端口不得被计为其他使用者');
+  const outcome = await a.manager.stopOwnedService();
+  assert.equal(outcome, 'no-others', '无同 authority 其他窗口：直接停止、不弹窗');
+  assert.equal(askCalls.length, 0, '不得弹出跨端口误判的决策窗');
+  assert.ok((a.child?.killed.length ?? 0) > 0, 'a 应清理自己的自启子进程');
+  // b 仍在 3081 复用：退出清理不应触碰 3080 的服务
+  await b.manager.releaseOnExit(true);
+  await a.manager.stop();
+  a.manager.dispose();
+  b.manager.dispose();
+  assert.deepEqual(await leases.list(), [], 'dispose 应清理各自租约');
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('租约：同 authority 多窗口仍共享计数，releaseOnExit 移交与最后清理符合协议', async () => {
+  const dir = await makeLeaseDir();
+  const leases = new FileUsersLeaseStore({ dir });
+  const extKills: number[] = [];
+  const ownerJar = new Map<string, number>();
+  const shared = {
+    usersLeases: leases,
+    leaseHeartbeatMs: 0,
+    ownerStore: {
+      load: (host: string, port: number) => ownerJar.get(`${host}:${port}`) ?? null,
+      save: (host: string, port: number, pid: number) => { ownerJar.set(`${host}:${port}`, pid); },
+      clear: (host: string, port: number) => { ownerJar.delete(`${host}:${port}`); },
+    },
+    externalProcess: {
+      isAlive: () => true,
+      stop: async (pid: number) => { extKills.push(pid); },
+    },
+  };
+  const a = makeHarness(undefined, { ...shared, selfId: 'win-a', selfPid: 8201 });
+  const b = makeHarness(undefined, { ...shared, selfId: 'win-b', selfPid: 8202 });
+  await bootOwned(a);
+  await bootReuse(b);
+  assert.equal((await a.manager.countOtherLiveUsers())?.length, 1, '同 authority 两窗口必须计数');
+  await a.manager.releaseOnExit(true);
+  assert.deepEqual(extKills, [], 'owner 先退出不得 kill 共享服务');
+  await b.manager.releaseOnExit(true);
+  assert.deepEqual(extKills, [1234], '最后使用者退出按 owner 记录清理');
+  await a.manager.stop();
+  a.manager.dispose();
+  b.manager.dispose();
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('租约：旧版无 authority 的租约不参与当前 authority 计数（按 TTL 淘汰）', async () => {
+  const dir = await makeLeaseDir();
+  const leases = new FileUsersLeaseStore({ dir });
+  const h = makeHarness(undefined, { usersLeases: leases, selfId: 'win-a', leaseHeartbeatMs: 0 });
+  const now = Date.now();
+  await leases.write({ id: 'legacy', pid: 1, startedAt: now, heartbeatAt: now }); // 无 authority（99.0.11 旧格式）
+  await bootOwned(h);
+  assert.equal((await h.manager.countOtherLiveUsers())?.length, 0, '旧租约无法判定 authority：不得计为其他使用者');
+  assert.equal((await leases.list())?.length, 2, 'list() 仍原样返回有效租约（含旧格式）');
+  assert.equal((await h.manager.stopOwnedService()), 'no-others', '旧租约不得触发误判弹窗');
+  await h.manager.stop();
+  h.manager.dispose();
+  await rm(dir, { recursive: true, force: true });
+});

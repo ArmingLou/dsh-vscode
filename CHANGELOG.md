@@ -1,3 +1,13 @@
+## [99.0.12] - 2026-12-19
+
+### 修复（多窗口在线计数未按 DSH 服务 authority 隔离）
+
+- **窗口租约按 `host:port` 隔离**：`UsersLease` 新增 `authority`（规范化 authority，IPv6 加方括号）；`registerSelf`/心跳写入当前窗口**实际连接**的 authority（含运行时端口 fallback），`pruneDeadUsers`/`countOtherLiveUsers` 只把**同 authority** 的租约算作「其他使用者」。两个窗口分别连 3080 与 3081（共用同一 `DSH_HOME`）时不再互相误判，各自 `stopOwnedService`/`releaseOnExit` 行为正确；同一端口多窗口仍共享计数。
+- **旧版无 authority 的租约**不参与任何 authority 的计数（按心跳 TTL 自然淘汰），避免旧格式租约污染新端口判定。
+- `resolveListenerPid`/`findListenerPid` 仍按当前窗口 `host`/`port` 解析；owner 记录继续按 `dsh.ownerPid@host:port` 分键。
+- 新增单测：不同 authority 互不计入且 owner 停止不弹窗、同 authority 多窗口仍计数且退出协议正确、旧无 authority 租约被忽略。
+- 桥接版本随扩展版本同步 bump 至 99.0.12。
+
 ## [99.0.11] - 2026-12-19
 
 ### 修复（复用窗口「停止服务」在 owner 记录缺失/失效时静默断开）
