@@ -17,6 +17,9 @@ import {
   windowsDshInvocation,
   isProcessAlive,
   stopExternalProcess,
+  findListenerPid,
+  parseLsofListenerPids,
+  parseNetstatListenerPids,
   stdioGuardEnv,
   withUtf8Locale,
   type ChildProcessLike,
@@ -681,4 +684,70 @@ test('withUtf8Locale：空串视为未设置，仍注入', () => {
 
 test('withUtf8Locale：win32 不注入', () => {
   assert.deepEqual(withUtf8Locale({}, 'win32'), {});
+});
+
+// —— 端口监听进程解析（owner 记录缺失/失效时定位共享服务强停目标）——
+
+test('parseLsofListenerPids：每行 pid 去重、忽略非数字行', () => {
+  assert.deepEqual(parseLsofListenerPids('1234\n5678\n1234\n'), [1234, 5678]);
+  assert.deepEqual(parseLsofListenerPids(''), []);
+  assert.deepEqual(parseLsofListenerPids('COMMAND PID\n1234\n0\n1\n'), [1234], 'pid<=1 剔除');
+});
+
+test('parseNetstatListenerPids：解析 LISTENING 行末 pid，并按端口/host 过滤', () => {
+  const out = [
+    '  TCP    127.0.0.1:3080         0.0.0.0:0              LISTENING       4321',
+    '  TCP    127.0.0.1:3081         0.0.0.0:0              LISTENING       9999',
+    '  TCP    [::1]:3080            [::]:0                 LISTENING       4321',
+    '  TCP    10.0.0.5:3080         10.0.0.9:55000         ESTABLISHED     8888',
+  ].join('\r\n');
+  assert.deepEqual(parseNetstatListenerPids(out, '127.0.0.1', 3080), [4321]);
+  assert.deepEqual(parseNetstatListenerPids(out, '0.0.0.0', 3080), [4321], '通配 host 匹配任意本地地址');
+  assert.deepEqual(parseNetstatListenerPids(out, '10.0.0.5', 3080), [], 'ESTABLISHED 不算监听');
+});
+
+test('findListenerPid：lsof 正常返回单个 pid', () => {
+  const calls: string[] = [];
+  const pid = findListenerPid('127.0.0.1', 3080, {
+    platform: 'darwin',
+    run: (cmd) => { calls.push(cmd); return '4321\n'; },
+  });
+  assert.equal(pid, 4321);
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0].includes('lsof') && calls[0].includes('-iTCP:3080') && calls[0].includes('LISTEN'));
+});
+
+test('findListenerPid：lsof 命令失败（无监听时退出码 1）返回 null，不抛异常', () => {
+  const pid = findListenerPid('127.0.0.1', 3080, {
+    platform: 'linux',
+    run: () => { throw new Error('Command failed: exit code 1'); },
+  });
+  assert.equal(pid, null);
+});
+
+test('findListenerPid：多个不同 pid 不猜（返回 null），同 pid 去重后返回', () => {
+  assert.equal(findListenerPid('127.0.0.1', 3080, { platform: 'linux', run: () => '1111\n2222\n' }), null);
+  assert.equal(findListenerPid('127.0.0.1', 3080, { platform: 'linux', run: () => '1111\n1111\n' }), 1111);
+});
+
+test('findListenerPid：排除自身进程与非法 pid；非法端口直接 null', () => {
+  const self = process.pid;
+  assert.equal(findListenerPid('127.0.0.1', 3080, {
+    platform: 'linux', run: () => `${self}\n`, excludePids: [],
+  }), null);
+  assert.equal(findListenerPid('127.0.0.1', 3080, { platform: 'linux', run: () => '1\n0\n' }), null);
+  assert.equal(findListenerPid('127.0.0.1', 0, { platform: 'linux', run: () => '1111\n' }), null);
+});
+
+test('findListenerPid：win32 走 netstat 解析，不调用 lsof', () => {
+  const calls: string[] = [];
+  const pid = findListenerPid('127.0.0.1', 3080, {
+    platform: 'win32',
+    run: (cmd) => {
+      calls.push(cmd);
+      return '  TCP    127.0.0.1:3080    0.0.0.0:0    LISTENING    4321\r\n';
+    },
+  });
+  assert.equal(pid, 4321);
+  assert.ok(calls[0].startsWith('netstat -ano -p tcp'), calls[0]);
 });

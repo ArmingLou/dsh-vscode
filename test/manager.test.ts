@@ -69,6 +69,8 @@ interface Harness {
   ownerJar: Map<string, number>;  // 内存跨窗口 owner pid 记录（键 host:port；模拟 globalState 的 dsh.ownerPid@…）
   externalKillCalls: number[];    // 强停记录：每次 externalProcess.stop(pid) 收到的 pid
   externalAlive: Map<number, boolean>; // externalProcess.isAlive 的存活覆写（缺省 true=存活）
+  listenerPid: number | null;      // findListenerPid 返回的端口监听 pid（默认 null=未定位）
+  listenerCalls: number;           // findListenerPid 调用次数
   usersJar: Map<string, number[]>; // 内存使用者注册表（键 host:port → 使用中窗口 pid 列表；模拟 globalState 的 dsh.users@…）
 }
 
@@ -94,6 +96,8 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
     ownerJar: new Map(),
     externalKillCalls: [],
     externalAlive: new Map(),
+    listenerPid: null,
+    listenerCalls: 0,
     usersJar: new Map(),
   };
   const probeService = async (_host: string, _port: number, _timeoutMs?: number, token?: string, cookie?: string): Promise<ProbeResult> => {
@@ -171,6 +175,11 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
       externalProcess: {
         isAlive: (pid) => h.externalAlive.get(pid) ?? true,
         stop: async (pid) => { h.externalKillCalls.push(pid); },
+      },
+      // 假端口监听解析：默认 null（未定位）；专项用例设 h.listenerPid 验证 owner 记录缺失/失效路径
+      findListenerPid: async () => {
+        h.listenerCalls += 1;
+        return h.listenerPid;
       },
       // 内存使用者注册表（模拟 globalState 的 dsh.users@host:port；键值直接存 pid 列表）
       usersStore: {
@@ -1624,37 +1633,153 @@ test('启动等待期子进程崩溃：不清除 pid 不同的他窗口 owner �
 
 // —— 复用窗口 stopSharedService（对话框经 deps.askStopReused 注入，决策分支全覆盖）——
 
-test('复用窗口 Stop：无 owner 记录 → 不弹窗、仅脱钩（no-record，维持原行为）', async () => {
+test('复用窗口 Stop：无 owner 记录但按端口定位到监听进程 → 弹窗，强停 kill listener pid（force-killed）', async () => {
   const askCalls: SharedStopAskInfo[] = [];
   const h = makeHarness(undefined, {
     askStopReused: async (info) => { askCalls.push(info); return 'force-stop'; },
   });
-  h.probeQueue = ['dsh']; // 复用就绪（owned=false）
+  h.listenerPid = 7777;
+  h.probeQueue = ['dsh']; // 复用就绪（owned=false），无 owner 记录
   await h.manager.ensureRunning();
   assert.equal(h.manager.getSnapshot().state, 'ready');
   assert.equal(h.manager.getSnapshot().owned, false);
   const outcome = await h.manager.stopSharedService();
-  assert.equal(outcome, 'no-record');
-  assert.equal(askCalls.length, 0, '无记录不弹对话框');
-  assert.equal(h.manager.getSnapshot().state, 'idle', '照旧脱钩');
-  assert.equal(h.externalKillCalls.length, 0, '不 kill 任何进程');
+  assert.equal(outcome, 'force-killed');
+  assert.equal(askCalls.length, 1, '无记录但服务仍活：必须弹对话框');
+  assert.equal(askCalls[0].pid, 7777);
+  assert.equal(askCalls[0].pidSource, 'listener');
+  assert.equal(askCalls[0].ownerRecordStale, false);
+  assert.deepEqual(h.externalKillCalls, [7777], '按端口解析的监听 pid 才是强停目标');
+  assert.equal(h.manager.getSnapshot().state, 'idle', '强停后照常脱钩');
   h.manager.dispose();
 });
 
-test('复用窗口 Stop：owner 记录 pid 已不存在 → 不弹窗、清失效记录、仅脱钩（gone）', async () => {
+test('复用窗口 Stop：无 owner 记录 + 监听 pid → 选「仅断开」不 kill，服务与连接语义保留', async () => {
+  const askCalls: SharedStopAskInfo[] = [];
+  const h = makeHarness(undefined, {
+    askStopReused: async (info) => { askCalls.push(info); return 'detach'; },
+  });
+  h.listenerPid = 7777;
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'detach');
+  assert.equal(askCalls.length, 1);
+  assert.equal(h.externalKillCalls.length, 0, '仅断开不 kill');
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：无 owner 记录 + 监听 pid 查不到 → 仍弹窗（无 pid 模式），选断开只脱钩', async () => {
+  const askCalls: SharedStopAskInfo[] = [];
+  const h = makeHarness(undefined, {
+    askStopReused: async (info) => { askCalls.push(info); return 'detach'; },
+  });
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'detach');
+  assert.equal(askCalls.length, 1, '无法定位进程也必须弹窗，不得静默断开');
+  assert.equal(askCalls[0].pid, null);
+  assert.equal(askCalls[0].pidSource, 'none');
+  assert.equal(h.listenerCalls, 1, '应尝试过端口监听解析');
+  assert.equal(h.externalKillCalls.length, 0);
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：无 pid 模式回调若返回 force-stop（防御）→ no-pid，不 kill 任何进程', async () => {
+  const h = makeHarness(undefined, {
+    askStopReused: async () => 'force-stop',
+  });
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'no-pid');
+  assert.equal(h.externalKillCalls.length, 0, '未定位到 pid 时绝不 kill');
+  assert.equal(h.manager.getSnapshot().state, 'idle', '仍照常脱钩');
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：无记录 + 取消 → 保持连接，不 kill、不脱钩', async () => {
+  const h = makeHarness(undefined, {
+    askStopReused: async () => 'cancel',
+  });
+  h.listenerPid = 7777;
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'cancel');
+  assert.equal(h.manager.getSnapshot().state, 'ready');
+  assert.equal(h.externalKillCalls.length, 0);
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：owner 记录 pid 已失效 + 按端口定位 → 清失效记录、弹窗，绝不 kill 失效 pid', async () => {
   const askCalls: SharedStopAskInfo[] = [];
   const h = makeHarness(undefined, {
     askStopReused: async (info) => { askCalls.push(info); return 'force-stop'; },
   });
   h.ownerJar.set('127.0.0.1:3080', 4242);
-  h.externalAlive.set(4242, false); // 记录的进程已死（owner 窗口崩溃残留）
+  h.externalAlive.set(4242, false); // 记录的进程已死（owner 窗口崩溃/服务被重启后的残留）
+  h.listenerPid = 5555;             // 3080 上实际存活的 DSH 监听进程
   h.probeQueue = ['dsh'];
   await h.manager.ensureRunning();
   const outcome = await h.manager.stopSharedService();
-  assert.equal(outcome, 'gone');
-  assert.equal(askCalls.length, 0, 'pid 已死不弹强停对话框');
+  assert.equal(outcome, 'force-killed');
+  assert.equal(askCalls.length, 1, '记录失效时仍应弹窗');
+  assert.equal(askCalls[0].pid, 5555);
+  assert.equal(askCalls[0].pidSource, 'listener');
+  assert.equal(askCalls[0].ownerRecordStale, true, '应告知用户启动方记录已失效');
+  assert.deepEqual(h.externalKillCalls, [5555], '只 kill 端口确认的监听 pid，绝不 kill 失效旧 pid');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '失效记录应已清除');
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：owner 记录 pid 已失效且无法定位监听 → 清失效记录、弹无 pid 对话框', async () => {
+  const askCalls: SharedStopAskInfo[] = [];
+  const h = makeHarness(undefined, {
+    askStopReused: async (info) => { askCalls.push(info); return 'detach'; },
+  });
+  h.ownerJar.set('127.0.0.1:3080', 4242);
+  h.externalAlive.set(4242, false);
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'detach');
+  assert.equal(askCalls.length, 1, '记录失效 + 查不到监听也必须弹窗');
+  assert.equal(askCalls[0].pid, null);
+  assert.equal(askCalls[0].ownerRecordStale, true);
   assert.equal(h.manager.getSnapshot().state, 'idle');
   assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '失效记录应顺带清除');
+  assert.equal(h.externalKillCalls.length, 0);
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：端口监听查询抛错 → 不抛崩，仍走无 pid 弹窗', async () => {
+  const askCalls: SharedStopAskInfo[] = [];
+  const h = makeHarness(undefined, {
+    askStopReused: async (info) => { askCalls.push(info); return 'detach'; },
+    findListenerPid: async () => { throw new Error('lsof timeout'); },
+  });
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'detach');
+  assert.equal(askCalls.length, 1);
+  assert.equal(askCalls[0].pid, null);
+  assert.equal(h.externalKillCalls.length, 0);
+  h.manager.dispose();
+});
+
+test('复用窗口 Stop：未注入决策回调 + 无记录 + 无法定位 → 旧装配兜底 no-record', async () => {
+  const h = makeHarness(); // 不注入 askStopReused
+  h.probeQueue = ['dsh'];
+  await h.manager.ensureRunning();
+  const outcome = await h.manager.stopSharedService();
+  assert.equal(outcome, 'no-record');
+  assert.equal(h.manager.getSnapshot().state, 'idle');
   assert.equal(h.externalKillCalls.length, 0);
   h.manager.dispose();
 });

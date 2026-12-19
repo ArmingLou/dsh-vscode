@@ -1,3 +1,14 @@
+## [99.0.11] - 2026-12-19
+
+### 修复（复用窗口「停止服务」在 owner 记录缺失/失效时静默断开）
+
+- **owner 记录缺失/失效时仍弹停止方式决策**：复用窗口点 Stop Service，只要 3080 上仍是活的共享 DSH 服务，就不再静默仅脱钩。无跨窗口 owner 记录（终端/旧版本扩展启动）或记录 pid 已死（owner 窗口崩溃/服务重启残留）时，按端口解析 LISTENING 进程并弹出「仅断开本窗口连接 / 强制停止服务 / 取消」；即使无法定位进程也弹窗，只给「仅断开 / 取消」并说明无法强停。
+- **新增 `findListenerPid(host, port)`**（`src/service/process.ts`）：macOS/Linux 用 `lsof -nP -iTCP:<port> -sTCP:LISTEN -t`，Windows 解析 `netstat -ano -p tcp` 的 LISTENING 行；命令缺失/超时/无结果/多 pid 一律返回 null（不猜测、不抛崩），并排除本进程与 pid 1。
+- **强停目标优先级**：仍存活的 owner 记录 pid → 否则端口解析的监听 pid；失效旧记录先清理、绝不参与 kill。强停前仍复检存活、SIGTERM→宽限→SIGKILL、成功后清理记录；失败保留 'kill-failed' 语义并仅脱钩。
+- `SharedStopAskInfo` 新增 `pidSource`（owner/listener/none）与 `ownerRecordStale`，`pid` 允许为 null；`SharedStopOutcome` 新增 'no-pid'；配套新增中英文案。
+- 新增/改写单测：无记录 + 监听 pid 强停/断开/取消、失效记录改用监听 pid 且不 kill 失效 pid、查不到监听仍弹窗、监听查询抛错不崩、旧装配兜底，以及 lsof/netstat 解析与多 pid 保守策略。
+- 桥接版本随扩展版本同步 bump 至 99.0.11（`bridge-client/package.json` 与 `client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.10] - 2026-12-19
 
 ### 修复（多窗口「停止服务」计数误判）

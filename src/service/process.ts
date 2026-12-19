@@ -591,6 +591,112 @@ export async function stopExternalProcess(pid: number, graceMs = 3000): Promise<
   await new Promise((resolve) => setTimeout(resolve, 200));
 }
 
+/**
+ * 按端口解析「正在 LISTEN 的进程 pid」（用于共享服务 owner 记录缺失/失效时定位强停目标）。
+ *
+ * 背景：复用窗口点 Stop Service 时，跨窗口 owner 记录可能缺失（服务由终端/旧版本扩展
+ * 启动）或记录 pid 已死（owner 窗口异常退出后残留），但 host:port 上的 DSH 服务仍活。
+ * 此时按端口解析真实监听进程，能继续提供「强制停止服务」，而不是静默仅断开。
+ *
+ * 平台命令：
+ * - macOS/Linux: `lsof -nP -iTCP:<port> -sTCP:LISTEN -t`（仅输出 pid，一行一个）；
+ * - Windows: `netstat -ano -p tcp`（解析 LISTENING 行末列 pid）。
+ *
+ * 弹性：命令不存在/超时/无结果/多个不同 pid 一律返回 null（不抛异常）。多 pid 不猜：
+ * 同端口可能被多个进程分别绑定不同地址，误杀风险高于「无法强停」的代价。
+ * 排除自身 pid 与 pid 1（绝不 kill 扩展宿主/init）。host 仅用于 Windows 地址过滤。
+ */
+export interface FindListenerPidOptions {
+  /** 平台名（默认 process.platform；单测可注入） */
+  platform?: NodeJS.Platform;
+  /** 命令执行器（默认 defaultExecSync；单测注入假输出） */
+  run?: ExecSyncFn;
+  /** 额外排除的 pid（默认再排除 process.pid 与 1） */
+  excludePids?: number[];
+}
+
+/** 归一化 host（去方括号、小写；localhost 视为 127.0.0.1） */
+function normalizeHost(host: string): string {
+  let h = host.trim().toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  if (h === 'localhost') h = '127.0.0.1';
+  return h;
+}
+
+/** 地址是否为通配监听（0.0.0.0 / :: / *） */
+function isWildcardHost(h: string): boolean {
+  return h === '' || h === '*' || h === '0.0.0.0' || h === '::';
+}
+
+/** 拆分 `host:port` / `[::1]:port` 形式的地址；解析失败返回 null */
+function splitHostPort(addr: string): { host: string; port: number } | null {
+  const bracket = /^\[(.+)\]:(\d+)$/.exec(addr.trim());
+  if (bracket) {
+    const port = Number(bracket[2]);
+    return Number.isInteger(port) ? { host: bracket[1].toLowerCase(), port } : null;
+  }
+  const idx = addr.lastIndexOf(':');
+  if (idx <= 0) return null;
+  const port = Number(addr.slice(idx + 1));
+  if (!Number.isInteger(port)) return null;
+  return { host: addr.slice(0, idx).toLowerCase(), port };
+}
+
+/** 解析 `lsof -t` 输出（每行一个 pid；忽略非数字行），去重 */
+export function parseLsofListenerPids(output: string): number[] {
+  const pids: number[] = [];
+  for (const raw of output.split('\n')) {
+    const line = raw.trim();
+    if (!/^\d+$/.test(line)) continue;
+    const pid = Number(line);
+    if (Number.isInteger(pid) && pid > 1) pids.push(pid);
+  }
+  return [...new Set(pids)];
+}
+
+/** 解析 Windows `netstat -ano -p tcp` 输出中目标 host:port 的 LISTENING pid，去重 */
+export function parseNetstatListenerPids(output: string, host: string, port: number): number[] {
+  const wantHost = normalizeHost(host);
+  const wantWildcard = isWildcardHost(wantHost);
+  const pids: number[] = [];
+  for (const raw of output.split('\n')) {
+    const match = /^\s*TCP\s+(\S+)\s+(\S+)\s+LISTENING\s+(\d+)\s*$/i.exec(raw);
+    if (!match) continue;
+    const local = splitHostPort(match[1]);
+    if (!local || local.port !== port) continue;
+    // host 过滤：通配任一侧都算匹配；否则要求完全相同
+    if (!wantWildcard && !isWildcardHost(local.host) && local.host !== wantHost) continue;
+    const pid = Number(match[3]);
+    if (Number.isInteger(pid) && pid > 1) pids.push(pid);
+  }
+  return [...new Set(pids)];
+}
+
+export function findListenerPid(
+  host: string,
+  port: number,
+  opts: FindListenerPidOptions = {},
+): number | null {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  const platform = opts.platform ?? process.platform;
+  const run = opts.run ?? defaultExecSync;
+  let pids: number[];
+  try {
+    if (platform === 'win32') {
+      pids = parseNetstatListenerPids(run('netstat -ano -p tcp'), host, port);
+    } else {
+      // macOS/Linux：lsof 无匹配时以退出码 1 结束（execSync 抛错）→ 统一按 null 处理
+      pids = parseLsofListenerPids(run(`lsof -nP -iTCP:${port} -sTCP:LISTEN -t`));
+    }
+  } catch {
+    return null;
+  }
+  const exclude = new Set<number>([process.pid, 1, ...(opts.excludePids ?? [])]);
+  const candidates = pids.filter((pid) => !exclude.has(pid));
+  // 0=未定位；>1=无法安全判定（不猜）
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
 /** 进程管理接口 */
 export interface ProcessRunner {
   /** 启动 dsh web 子进程（命令名按平台选择） */

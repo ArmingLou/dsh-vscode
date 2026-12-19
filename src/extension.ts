@@ -604,22 +604,29 @@ export function activate(context: vscode.ExtensionContext): void {
     ownerStore,
     usersLeases,
     storageSnapshotGetter: () => storageSyncStore.load(),
-    // 复用窗口「停止服务」遇到「另一窗口启动的共享服务」时的决策对话框（modal 三选一，
-    // 强停前再弹一次红色二次确认；仅 dsh.stop 命令路径会触发，deactivate 的 stop() 绝不弹窗）
+    // 复用窗口「停止服务」遇到活着的共享服务时的决策对话框（modal 三选一，但有 pid 才提供
+    // 「强制停止服务」；强停前再弹一次红色二次确认；仅 dsh.stop 命令路径会触发，
+    // deactivate 的 stop() 绝不弹窗）。owner 记录缺失/失效时同样弹窗，不静默断开。
     askStopReused: async (info) => {
       const authority = info.authority;
       const detachOnly = t('stop.detachOnly');
       const forceStop = t('stop.forceStop');
       const cancel = t('stop.cancel');
-      appendLog(`[stop] ${authority} 上的共享 DSH 服务由另一窗口启动（pid=${info.pid}），弹出停止方式选择`);
-      const choice = await vscode.window.showWarningMessage(
-        t('stop.sharedPrompt', { authority }),
-        { modal: true },
-        detachOnly,
-        forceStop,
-        cancel,
+      const canForceStop = info.pid !== null;
+      const prompt = canForceStop
+        ? (info.ownerRecordStale
+          ? t('stop.sharedPromptStale', { authority })
+          : info.pidSource === 'listener'
+            ? t('stop.sharedPromptExternal', { authority })
+            : t('stop.sharedPrompt', { authority }))
+        : t('stop.sharedPromptNoPid', { authority });
+      appendLog(
+        `[stop] ${authority} 弹出停止方式选择（pid=${info.pid ?? '未定位'}，来源=${info.pidSource}，owner 记录失效=${info.ownerRecordStale}）`,
       );
-      if (choice === forceStop) {
+      const choice = canForceStop
+        ? await vscode.window.showWarningMessage(prompt, { modal: true }, detachOnly, forceStop, cancel)
+        : await vscode.window.showWarningMessage(prompt, { modal: true }, detachOnly, cancel);
+      if (canForceStop && choice === forceStop) {
         // 强停影响所有使用者：二次红色确认后才真正执行（ESC/关闭弹窗按取消处理）
         const confirmStop = t('stop.confirmStop');
         const confirmed = await vscode.window.showWarningMessage(
@@ -871,8 +878,9 @@ export function activate(context: vscode.ExtensionContext): void {
    *   askStopOwned 回调内）；无其他使用者 / 注册表读不到 → 不弹窗（直接停 / 保守移交）。
    * - 自有服务（owned）但未就绪 → 直接 manager.stop()（避免打断启动流程的复杂语义）；
    * - 复用他窗口的共享服务（ready 且 owned=false）→ manager.stopSharedService()：
-   *   有存活 owner 记录 → 弹「仅断开本窗口连接 / 强制停止服务 / 取消」+ 强停二次确认
-   *   （对话框在注入的 askStopReused 回调内，见上）；无记录 / 记录失效 → 提示后仅脱钩。
+   *   有存活 owner 记录 → 弹「仅断开本窗口连接 / 强制停止服务 / 取消」+ 强停二次确认；
+   *   记录缺失/失效 → 按端口解析监听进程，仍弹同一决策框（无 pid 时只给「仅断开 / 取消」
+   *   并说明无法强停），不再静默直接断开。对话框在注入的 askStopReused 回调内（见上）。
    * 程序化停止（deactivate/窗口关闭）仍走 manager.stop() 纯脱钩路径，绝不弹窗。
    */
   function stopServiceCmd(): void {
@@ -902,6 +910,8 @@ export function activate(context: vscode.ExtensionContext): void {
         void vscode.window.showInformationMessage(t('stop.noOwnerRecord', { authority }));
       } else if (outcome === 'gone') {
         void vscode.window.showInformationMessage(t('stop.ownerDead'));
+      } else if (outcome === 'no-pid') {
+        void vscode.window.showWarningMessage(t('stop.noPid', { authority }));
       } else if (outcome === 'kill-failed') {
         void vscode.window.showWarningMessage(t('stop.killFailed', { authority }));
       }

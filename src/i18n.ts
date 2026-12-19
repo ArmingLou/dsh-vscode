@@ -60,6 +60,14 @@ const messages = {
     // 复用窗口「停止服务」的共享服务强停（对话框与提示）
     'stop.sharedPrompt':
       'The DSH service at {authority} is running from another window. Stopping it will disconnect every window currently using it. Choose how to proceed:',
+    'stop.sharedPromptStale':
+      'The DSH service at {authority} is still running, but the record of the window that started it is missing or stale. Stopping it will disconnect every window currently using it. Choose how to proceed:',
+    'stop.sharedPromptExternal':
+      'A live DSH service is running at {authority}, but this window could not find the record of what started it. Stopping it will disconnect every window currently using it. Choose how to proceed:',
+    'stop.sharedPromptNoPid':
+      'A DSH service is still running at {authority}, but this window could not locate its process, so it cannot be force-stopped from here. You can disconnect this window only.',
+    'stop.noPid':
+      'Could not locate the process behind the DSH service at {authority}. This window has disconnected; the service may still be running.',
     'stop.detachOnly': 'Disconnect This Window Only',
     'stop.forceStop': 'Force Stop Service',
     'stop.cancel': 'Cancel',
@@ -151,6 +159,14 @@ const messages = {
     // 复用窗口「停止服务」的共享服务强停（对话框与提示）
     'stop.sharedPrompt':
       '{authority} 上的 DSH 服务由另一个窗口启动，停止它将影响所有正在使用它的窗口。请选择处理方式：',
+    'stop.sharedPromptStale':
+      '{authority} 上的 DSH 服务仍在运行，但启动它的窗口记录已缺失或失效。停止它将影响所有正在使用它的窗口。请选择处理方式：',
+    'stop.sharedPromptExternal':
+      '{authority} 上仍有活的 DSH 服务，但本窗口未找到启动方记录。停止它将影响所有正在使用它的窗口。请选择处理方式：',
+    'stop.sharedPromptNoPid':
+      '{authority} 上仍有 DSH 服务在运行，但本窗口无法定位其进程，因此无法在此强停。只能断开本窗口连接。',
+    'stop.noPid':
+      '未能定位 {authority} 上 DSH 服务对应的进程。本窗口已断开连接，服务可能仍在运行。',
     'stop.detachOnly': '仅断开本窗口连接',
     'stop.forceStop': '强制停止服务',
     'stop.cancel': '取消',

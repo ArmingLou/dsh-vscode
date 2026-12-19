@@ -3,6 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { findFreePort, PORT_FALLBACK_ATTEMPTS, type ProbeResult } from './detect';
 import {
+  findListenerPid,
   isProcessAlive,
   stopExternalProcess,
   type ChildProcessLike,
@@ -202,6 +203,12 @@ export interface ManagerDeps {
    */
   externalProcess?: { isAlive(pid: number): boolean; stop(pid: number): Promise<void> };
   /**
+   * 按 host:port 解析正在 LISTEN 的进程 pid（owner 记录缺失/失效时定位强停目标）。
+   * 未注入时默认 process.ts 的 findListenerPid（lsof / netstat）；单测注入假实现。
+   * 允许返回 null（未定位/不唯一/查询失败）——调用方按「无 pid」模式弹窗，不抛崩。
+   */
+  findListenerPid?: (host: string, port: number) => number | null | Promise<number | null>;
+  /**
    * localStorage 持久化快照 getter（返回 dsh.forge-viewed.v1.* 键值对）。
    * 代理启动时读取快照，内嵌到 restore.js 脚本中，在 DSH 页面加载前写入 localStorage。
    * 未注入时代理不注入 restore.js（旧行为）。
@@ -345,14 +352,27 @@ export interface UsersStore {
   clear(host: string, port: number): void | Promise<void>;
 }
 
-/** 「复用窗口停止共享服务」决策回调的入参（记录存在且 pid 存活时才回调） */
+/**
+ * pid 来源：owner=仍存活的跨窗口 owner 记录；listener=按端口解析到的监听进程；
+ * none=无法定位（查询失败/无结果/多结果/记录失效且查询失败）。
+ */
+export type SharedStopPidSource = 'owner' | 'listener' | 'none';
+
+/**
+ * 「复用窗口停止共享服务」决策回调的入参（只要连着的是活的共享服务就回调；
+ * owner 记录缺失/失效时仍会回调，此时 pid 可能来自端口监听解析，或为 null 表示无法定位）。
+ */
 export interface SharedStopAskInfo {
   host: string;
   port: number;
   /** 展示用 host:port（日志与文案变量） */
   authority: string;
-  /** owner 记录中的 pid（目标 dsh 服务进程） */
-  pid: number;
+  /** 可强停的目标 dsh 服务进程 pid；null=无法定位（对话框应只提供「仅断开/取消」） */
+  pid: number | null;
+  /** pid 来源（owner 记录 / 端口监听解析 / 无法定位） */
+  pidSource: SharedStopPidSource;
+  /** 跨窗口 owner 记录存在但 pid 已失效（已清理，不参与强停） */
+  ownerRecordStale: boolean;
 }
 
 /**
@@ -369,8 +389,9 @@ export type SharedStopDecision = 'detach' | 'force-stop' | 'cancel';
  * - 'cancel'：用户取消，保持连接；
  * - 'detach'：仅断开本窗口（用户选择，或未注入决策回调时的旧行为兜底）；
  * - 'force-killed'：已强停共享服务进程并清 owner 记录，本窗口脱钩；
- * - 'gone'：owner 记录的 pid 已不存在（进程已退出/弹窗期间退出），清失效记录后仅脱钩；
- * - 'no-record'：无 owner 记录（终端或旧版本扩展启动），维持原行为仅脱钩；
+ * - 'gone'：目标 pid 已不存在（进程已退出/弹窗期间退出），清失效记录后仅脱钩；
+ * - 'no-record'：无 owner 记录且未注入决策回调（旧装配兜底），仅脱钩；
+ * - 'no-pid'：无法定位监听进程（查询失败/不唯一），用户选择强停也做不到，仅脱钩；
  * - 'kill-failed'：强停信号发送失败（如 EPERM），本窗口脱钩但服务可能仍在运行。
  */
 export type SharedStopOutcome =
@@ -379,6 +400,7 @@ export type SharedStopOutcome =
   | 'force-killed'
   | 'gone'
   | 'no-record'
+  | 'no-pid'
   | 'kill-failed';
 
 /** 「owner 窗口停止服务」决策回调的入参（使用者注册表显示还有其他存活窗口时才回调） */
@@ -455,6 +477,10 @@ const defaultExternalProcess = {
   isAlive: (pid: number): boolean => isProcessAlive(pid),
   stop: (pid: number): Promise<void> => stopExternalProcess(pid),
 };
+
+/** 默认端口监听进程解析（process.ts 的真实实现）；单测注入假实现避免触碰真实进程 */
+const defaultFindListenerPid = (host: string, port: number): number | null =>
+  findListenerPid(host, port);
 
 /** resolvePortConflict 的内部结果（manager 私有流转，不对外） */
 export type PortConflictResolution =
@@ -805,12 +831,15 @@ export class ServiceManager {
   /**
    * 「停止服务」的共享服务语义（**仅由命令层调用**；deactivate/程序化 stop 仍走 stop()）。
    * 复用窗口（ready 且 owned=false）点 Stop Service 时先查跨窗口 owner 记录：
-   * - 无记录（终端启动 / 旧版本扩展启动）→ 维持旧行为仅脱钩（'no-record'，调用方提示）；
-   * - 记录存在但 pid 已死 → 清失效记录 + 仅脱钩（'gone'，调用方提示「服务进程已退出」）；
-   * - 记录存活 → 经 deps.askStopReused 弹窗决策：
+   * - 记录存在且 pid 存活 → 该 pid 作为强停目标（来源 owner）；
+   * - 无记录 / 记录 pid 已死 → 清理失效记录（若有），再按端口解析 LISTENING 进程 pid
+   *   （来源 listener；查询失败/无结果/多结果 → 无 pid 模式）；
+   * - 无论是否定位到 pid，只要仍连着活的共享服务就经 deps.askStopReused 弹窗决策
+   *   （无 pid 时回调只应提供「仅断开 / 取消」并说明无法强停）：
    *   cancel=保持连接不动；detach=仅断开本窗口；force-stop（回调内已完成二次确认）=
-   *   先复检 pid 存活（弹窗期间可能已退出）→ SIGTERM→宽限→SIGKILL 单 pid 强停
+   *   先复检目标 pid 存活（弹窗期间可能已退出）→ SIGTERM→宽限→SIGKILL 单 pid 强停
    *   （不碰进程组：外部进程组不归本扩展管理）→ 清 owner 记录 → 照常脱钩。
+   *   失效的旧记录 pid 绝不参与 kill；只有「存活记录 pid / 端口确认的监听 pid」可被强停。
    *   owner 窗口侧由子进程 exit 监听自动感知（handleUnexpectedExit）并清理自身状态与记录。
    * 强停失败（EPERM 等）→ 'kill-failed'：本窗口仍脱钩，owner 记录保留（服务可能仍在运行）。
    */
@@ -824,27 +853,51 @@ export class ServiceManager {
     const ext = this.deps.externalProcess ?? defaultExternalProcess;
     const authority = `${this.opts.host}:${this.opts.port}`;
     const recorded = await this.readSharedOwner();
-    if (recorded === null) {
-      this.deps.log(`[stop] ${authority} 无跨窗口 owner 记录（终端/旧版本扩展启动），无法强停，仅断开本窗口`);
-      await this.detachReused();
-      return 'no-record';
+    let pid: number | null = null;
+    let pidSource: SharedStopPidSource = 'none';
+    let ownerRecordStale = false;
+    if (recorded !== null) {
+      if (ext.isAlive(recorded.pid)) {
+        pid = recorded.pid;
+        pidSource = 'owner';
+      } else {
+        ownerRecordStale = true;
+        // 失效记录先行清理：绝不作为 kill 目标，也不留给后续窗口误用
+        this.deps.log(`[stop] owner 记录进程 pid=${recorded.pid} 已不存在（${authority}），清除失效记录并尝试按端口定位监听进程`);
+        await this.clearOwnerPidIfMine(recorded.pid);
+      }
     }
-    const pid = recorded.pid;
-    if (!ext.isAlive(pid)) {
-      this.deps.log(`[stop] owner 记录进程 pid=${pid} 已不存在（${authority}），清除失效记录并仅断开本窗口`);
-      await this.clearOwnerPidIfMine(pid);
-      await this.detachReused();
-      return 'gone';
+    if (pid === null) {
+      const listener = await this.resolveListenerPid();
+      if (listener !== null) {
+        pid = listener;
+        pidSource = 'listener';
+        this.deps.log(`[stop] 按端口定位到 ${authority} 的监听进程 pid=${listener}，作为强停候选`);
+      } else if (recorded === null) {
+        this.deps.log(`[stop] ${authority} 无跨窗口 owner 记录（终端/旧版本扩展启动），且未能按端口定位监听进程`);
+      } else {
+        this.deps.log(`[stop] ${authority} 的 owner 记录已失效，且未能按端口定位监听进程（查询失败或无/多个结果）`);
+      }
     }
     const ask = this.deps.askStopReused;
     if (!ask) {
       // 未注入决策回调（旧装配/单测兜底）：维持旧行为直接脱钩
       this.deps.log('[stop] 未注入共享服务停止决策回调（旧装配），仅断开本窗口');
       await this.detachReused();
-      return 'detach';
+      if (ownerRecordStale) return 'gone';
+      return recorded === null ? 'no-record' : 'detach';
     }
-    this.deps.log(`[stop] ${authority} 上的共享 DSH 服务由另一窗口启动（pid=${pid}），弹出停止方式决策`);
-    const decision = await ask({ host: this.opts.host, port: this.opts.port, authority, pid });
+    this.deps.log(
+      `[stop] ${authority} 弹出停止方式决策（pid=${pid ?? '未定位'}，来源=${pidSource}，owner 记录失效=${ownerRecordStale}）`,
+    );
+    const decision = await ask({
+      host: this.opts.host,
+      port: this.opts.port,
+      authority,
+      pid,
+      pidSource,
+      ownerRecordStale,
+    });
     if (decision === 'cancel') {
       this.deps.log(`[stop] 用户取消：保持与 ${authority} 的连接`);
       return 'cancel';
@@ -854,17 +907,23 @@ export class ServiceManager {
       await this.detachReused();
       return 'detach';
     }
-    // force-stop：回调内已通过二次确认；执行前复检 pid（弹窗期间进程可能已退出）
+    // force-stop：回调内已通过二次确认；无 pid 时无法执行（回调本不应提供该选项，防御处理）
+    if (pid === null) {
+      this.deps.log(`[stop] 无法定位 ${authority} 上的监听进程，不能强停，仅断开本窗口`);
+      await this.detachReused();
+      return 'no-pid';
+    }
+    // 执行前复检 pid（弹窗期间进程可能已退出）
     if (!ext.isAlive(pid)) {
       this.deps.log(`[stop] 强停前发现 pid=${pid} 已不存在（${authority}，弹窗期间退出），清除记录并仅断开本窗口`);
-      await this.clearOwnerPidIfMine(pid);
+      if (pidSource === 'owner') await this.clearOwnerPidIfMine(pid);
       await this.detachReused();
       return 'gone';
     }
     this.set({ state: 'stopping' });
     try {
       await ext.stop(pid);
-      this.deps.log(`[stop] 已强制终止共享 DSH 服务进程 pid=${pid}（${authority}）`);
+      this.deps.log(`[stop] 已强制终止共享 DSH 服务进程 pid=${pid}（${authority}，来源=${pidSource}）`);
     } catch (err) {
       this.deps.log(`[stop] 强制终止 pid=${pid} 失败: ${String(err)}`);
       await this.detachReused();
@@ -873,6 +932,27 @@ export class ServiceManager {
     await this.clearOwnerPidIfMine(pid); // 强停成功清记录（owner 窗口侧的 exit 清理同样会清，幂等）
     await this.detachReused();
     return 'force-killed';
+  }
+
+  /**
+   * 按端口解析当前 LISTENING 进程 pid（owner 记录缺失/失效时的强停候选）。
+   * 依赖注入优先；任何异常/非法值一律降级为 null（不抛崩、不猜 pid）。
+   */
+  private async resolveListenerPid(): Promise<number | null> {
+    const find = this.deps.findListenerPid ?? defaultFindListenerPid;
+    const authority = `${this.opts.host}:${this.opts.port}`;
+    try {
+      const pid = await find(this.opts.host, this.opts.port);
+      if (pid === null || pid === undefined) return null;
+      if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) {
+        this.deps.log(`[stop] 端口监听解析返回非法/危险 pid=${String(pid)}（${authority}），忽略`);
+        return null;
+      }
+      return pid;
+    } catch (err) {
+      this.deps.log(`[stop] 端口监听进程解析失败（${authority}）: ${String(err)}`);
+      return null;
+    }
   }
 
   /**
