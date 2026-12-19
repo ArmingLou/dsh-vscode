@@ -55,6 +55,7 @@ interface Harness {
   spawnCount: number;
   spawnOpenInBrowser: boolean[]; // 每次 startDsh 传入的 openInBrowser（用于断言 --no-open 兜底）
   probeCount: number;           // 探测调用次数，用于断言定时器已清理
+  probeTimeouts: (number | undefined)[]; // 每次探测收到的超时（断言启动期/运行期超时分离）
   probeTokens: (string | null)[]; // 每次探测收到的访问令牌（null=未带令牌）
   probeCookies: (string | null)[]; // 每次探测收到的会话 Cookie（null=未带 Cookie）
   states: string[];             // 记录状态变化序列
@@ -79,6 +80,7 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
     spawnCount: 0,
     spawnOpenInBrowser: [],
     probeCount: 0,
+    probeTimeouts: [],
     probeTokens: [],
     probeCookies: [],
     states: [],
@@ -96,6 +98,7 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
   };
   const probeService = async (_host: string, _port: number, _timeoutMs?: number, token?: string, cookie?: string): Promise<ProbeResult> => {
     h.probeCount += 1;
+    h.probeTimeouts.push(_timeoutMs);
     h.probeTokens.push(token ?? null);
     h.probeCookies.push(cookie ?? null);
     return h.probeQueue.length > 1 ? h.probeQueue.shift()! : h.probeQueue[0];
@@ -141,6 +144,10 @@ function makeHarness(opts?: Partial<Parameters<ServiceManager['reconfigure']>[0]
       processRunner,
       log: () => {},
       startTimeoutMs: 50,
+      // 99.0.9 启动加固：既有用例默认关闭 foreign 复探与首次交换宽限，保持 v99.0.8 时序；
+      // 专项用例分别注入正数验证新行为（避免每个旧用例多吃 ~1.5s / 悬挂 500ms 定时器）。
+      foreignRecheckAttempts: 0,
+      proxyFirstExchangeGraceMs: 0,
       proxyFactory: fakeProxyFactory,
       // 内存会话 Cookie 存储（模拟 globalState；跨复用路径断言用）
       cookieStore: {
@@ -2744,4 +2751,147 @@ test('多窗口：两个窗口各自 exchange 得到独立 Cookie，共享存储
   assert.equal(cookieJar.get('127.0.0.1:3080'), 'peer-session-2', '共享存储为最后写（已知小竞态，仅持久化值）');
   a.manager.dispose();
   b.manager.dispose();
+});
+
+// —— 99.0.9 启动期加固：启动超时放宽 / foreign 回退前复探 / 首次交换宽限与代理竞态 ——
+
+test('启动阶段探测超时放宽：spawn 等待期用 startupProbeTimeoutMs，运行期重连仍用 timeoutMs', async () => {
+  const probeTimeouts: (number | undefined)[] = [];
+  const h = makeHarness({ timeoutMs: 100, startupProbeTimeoutMs: 8000 }, {
+    probeService: async (_host, _port, timeout, t) => {
+      probeTimeouts.push(timeout);
+      return t === 'TOK-STARTUP' ? 'dsh' : 'down';
+    },
+  });
+  const p = h.manager.ensureRunning();
+  await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-STARTUP\n');
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  assert.ok(probeTimeouts.includes(8000), '等待就绪的探测应使用启动阶段超时（8000ms）');
+  assert.ok(!probeTimeouts.includes(100), '启动阶段不得使用运行期 100ms 快速失败超时');
+
+  probeTimeouts.length = 0;
+  const s2 = await h.manager.reconnect();
+  assert.equal(s2.state, 'ready');
+  assert.ok(probeTimeouts.includes(100), '就绪后的手动重连探测应回到运行期超时（100ms 快速失败）');
+  assert.ok(!probeTimeouts.includes(8000), '运行期不得再使用启动宽限超时');
+  h.manager.dispose();
+});
+
+test('初始探测 foreign：换端口前复探确认为 dsh → 保留当前端口复用（不换端口、不 spawn）', async () => {
+  const logs: string[] = [];
+  const fallbackCalls: [number, number][] = [];
+  const h = makeHarness(undefined, {
+    log: (line) => logs.push(line),
+    onPortFallback: (a, b) => fallbackCalls.push([a, b]),
+    foreignRecheckAttempts: 2,
+    foreignRecheckDelayMs: 0,
+  });
+  // 初始 foreign → 复探 1 仍 foreign → 复探 2 命中 dsh（启动中的 DSH 鉴权页就绪）
+  h.probeQueue = ['foreign', 'foreign', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.equal(s.owned, false);
+  assert.equal(h.spawnCount, 0, '复探确认 dsh 后应复用当前端口，不 spawn 新实例');
+  assert.equal(fallbackCalls.length, 0, '不得触发端口回退');
+  assert.equal(h.manager.getTarget().port, 3080, '端口保持不变');
+  assert.ok(logs.some((l) => l.includes('回退前复探（1/2）')));
+  assert.ok(logs.some((l) => l.includes('复探确认端口 3080 上是 dsh')));
+  h.manager.dispose();
+});
+
+test('初始探测 foreign：复探仍为 foreign → 维持真实占用语义（换端口回退）', async () => {
+  const logs: string[] = [];
+  const fallbackCalls: [number, number][] = [];
+  const h = makeHarness(undefined, {
+    log: (line) => logs.push(line),
+    onPortFallback: (a, b) => fallbackCalls.push([a, b]),
+    foreignRecheckAttempts: 1,
+    foreignRecheckDelayMs: 0,
+  });
+  // 全部候选（含 3080）始终 foreign → 复用既有 50 次候选探测后报占用
+  h.probeQueue = ['foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed');
+  assert.equal(s.error, 'err.portOccupied');
+  assert.equal(fallbackCalls.length, 0);
+  assert.equal(h.spawnCount, 0);
+  assert.ok(logs.some((l) => l.includes('回退前复探（1/1）')));
+  h.manager.dispose();
+});
+
+test('初始探测 foreign：复探为 dsh-unauthenticated → 保留当前端口并进入既有冲突决策（不静默换端口）', async () => {
+  const askCalls: string[] = [];
+  const h = makeHarness(undefined, {
+    foreignRecheckAttempts: 1,
+    foreignRecheckDelayMs: 0,
+    askPortConflict: async (info) => {
+      askCalls.push(`${info.host}:${info.port}`);
+      return { kind: 'other-port' }; // 选择换端口（由既有回退路径处理）
+    },
+  });
+  h.probeQueue = ['foreign', 'dsh-unauthenticated'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(askCalls.length, 1, '复探确认疑似 dsh 后必须进入三选一决策，而不是直接换端口');
+  assert.deepEqual(askCalls, ['127.0.0.1:3080']);
+  // 用户选择 other-port 后回退探测：候选端口同样返回 dsh-unauthenticated（队列末值）→ 无空闲端口
+  assert.equal(s.state, 'failed');
+  assert.equal(s.error, 'err.portOccupied');
+  h.manager.dispose();
+});
+
+test('代理竞态：ensureProxy 启动期间 stopProxy（disconnectEmbed）→ 完成时丢弃实例并停止，不留悬挂代理', async () => {
+  let created = 0;
+  let stopped = 0;
+  let releaseStart: (() => void) | null = null;
+  const h = makeHarness({ externalToken: 'EXT-RACE' }, {
+    proxyFactory: () => {
+      created += 1;
+      return {
+        url: 'http://127.0.0.1:59001/',
+        sessionCookie: 'session-race',
+        start: () => new Promise<void>((resolve) => { releaseStart = resolve; }),
+        stop: async () => { stopped += 1; },
+        setToken: async () => {},
+      };
+    },
+  });
+  h.probeQueue = ['dsh'];
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 500;
+  while (created === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(created, 1, '应已创建代理并进入慢启动');
+  await h.manager.disconnectEmbed(); // stopProxy：代次递增（此时 this.proxy 尚未挂回）
+  releaseStart!();
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  assert.equal(s.embedUrl, null, '过期代理不得挂回（embedUrl 保持 null）');
+  assert.equal(stopped, 1, '启动完成时发现代次已变 → 主动停止该实例');
+  h.manager.dispose();
+});
+
+test('捕获启动令牌后首次建代理带短宽限：宽限内不启动，随后启动（吸收重启窗口 exchange 瞬态）', async () => {
+  const h = makeHarness({ timeoutMs: 100, pollMs: 5 }, {
+    probeService: async () => 'down', // 等待循环不会自行命中 dsh：仅观察令牌捕获路径
+    startTimeoutMs: 5000,
+    proxyFirstExchangeGraceMs: 40,
+  });
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  assert.equal(h.spawnCount, 1);
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-GRACE\n');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(h.proxyStarts, 0, '宽限期内不得立即建代理/交换令牌');
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(h.proxyStarts, 1, '宽限结束后应按捕获的令牌建代理');
+  assert.equal(h.proxyCreations[0]?.token, 'TOK-GRACE');
+  await h.manager.stop();
+  await p;
+  h.manager.dispose();
 });

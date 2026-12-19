@@ -1,3 +1,12 @@
+## [99.0.9] - 2026-12-19
+
+### 修复（启动期加固）
+
+- **启动阶段探测超时放宽**：新增 `ManagerOptions.startupProbeTimeoutMs`（扩展装配为 8s），spawn 后的初始探测、foreign 复探、等待就绪轮询与启动期 Cookie/令牌复用探测统一使用；运行期（手动重连、冲突决策重探）仍保持 3s 快速失败。修复 dsh 冷启动/重启期令牌交换偶发 >3s 时反复 `direct http timeout after 3000ms`、就绪判定被拖慢的问题。`detect.ts` 的 foreign 分类语义不变。
+- **初始探测 foreign 的回退前复探**：检测到 `foreign` 且 `autoStart` 时，换端口前以可配置的短间隔复探（默认 2 次 × 750ms，`foreignRecheckAttempts`/`foreignRecheckDelayMs` 可注入）。复探命中 `dsh` 直接复用当前端口，命中 `dsh-unauthenticated` 进入既有三选一决策；仍为 `foreign` 才走原换端口回退。修复「启动中的 DSH 鉴权页未就绪 → 带令牌探测 401 → 误判端口被占用 → 无谓换端口」。
+- **bridge 重启窗口的令牌交换加固**：捕获启动令牌后首次建面板代理前加入极短宽限（默认 500ms，`proxyFirstExchangeGraceMs` 可注入 0），并引入代理代次（`proxyGeneration`）——`ensureProxy` 的慢启动若在 `stopProxy`/重启之后完成，会主动停止该实例而不再挂回，消除 `ensureProxy` 与 `stopProxy` 的竞态；交换失败仍走既有 3 次/1s 重试自愈。
+- 桥接版本随扩展版本同步 bump 至 99.0.9（`bridge-client/package.json` 与 `client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.8] - 2026-12-19
 
 ### 修复

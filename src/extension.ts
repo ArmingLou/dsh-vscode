@@ -65,7 +65,10 @@ const BRIDGE_EVAL_DELAY_MS = 22000;
  */
 const BRIDGE_RESTART_DEBOUNCE_MS = 300;
 
-/** DshConfig → ManagerOptions（探测 3s、轮询 0.5s，与规格一致） */
+/** 启动阶段单次探测超时（毫秒）：dsh 冷启动/重启期令牌交换偶发 >3s，运行期仍保持 3s 快速失败 */
+const STARTUP_PROBE_TIMEOUT_MS = 8000;
+
+/** DshConfig → ManagerOptions（探测 3s、启动阶段 8s、轮询 0.5s，与规格一致） */
 function toManagerOptions(config: DshConfig): ManagerOptions {
   return {
     host: config.host,
@@ -80,6 +83,7 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     rememberLaunchToken: config.rememberLaunchToken, // 记住并自动重试最后一次启动令牌（dsh.rememberLaunchToken）
     proxyPort: config.proxyPort, // 面板代理监听端口（dsh.proxyPort）
     timeoutMs: 3000,
+    startupProbeTimeoutMs: STARTUP_PROBE_TIMEOUT_MS,
     pollMs: 500,
   };
 }

@@ -36,8 +36,15 @@ export interface ManagerOptions {
   autoStart: boolean;
   /** 子进程工作目录（兜底：让 dsh web 以 VS Code 工作区为 cwd，缺省则不指定） */
   cwd?: string;
-  /** 单次探测超时（毫秒） */
+  /** 单次探测超时（毫秒）：运行期用（快速失败） */
   timeoutMs: number;
+  /**
+   * 启动阶段的单次探测超时（毫秒，默认 8000）：
+   * spawn 后的初始探测、foreign 复探与等待就绪轮询使用。dsh 冷启动/bridge 重启期间
+   * 令牌交换与首页渲染偶发超过 3s（99.0.8 重启日志实测反复 `direct http timeout after 3000ms`），
+   * 与运行期 timeoutMs 分离，避免为容忍冷启动而拖慢正常运行期的失败判定。
+   */
+  startupProbeTimeoutMs?: number;
   /** 等待就绪的轮询间隔（毫秒） */
   pollMs: number;
   /** dsh 可执行文件绝对路径（非空时优先于平台默认命令名使用） */
@@ -194,6 +201,21 @@ export interface ManagerDeps {
    * 其他窗口正在使用的共享服务。
    */
   askStopOwned?: (info: OwnedStopAskInfo) => Promise<OwnedStopDecision>;
+  /**
+   * 初始探测为 foreign 时、回退换端口前的短间隔复探次数（默认 2；0=关闭）。
+   * 启动中的 DSH 在鉴权页就绪前会对带令牌探测返回 401（响应体无 dsh 标记 → foreign），
+   * 不确认就换端口会把「正在启动的 DSH」误判为「端口被其他程序占用」。
+   */
+  foreignRecheckAttempts?: number;
+  /** foreign 回退前复探的间隔（毫秒，默认 750；单测注入 0/小值缩短耗时） */
+  foreignRecheckDelayMs?: number;
+  /**
+   * 捕获启动令牌后、首次建面板代理（令牌交换）前的宽限（毫秒，默认 500）。
+   * bridge 变更触发的重启窗口内，新 dsh 的鉴权页/BOOT 尚未就绪，立即 exchange 会
+   * 返回非 303/无 dsh-auth cookie；留出极短宽限可显著减少首轮失败。
+   * 失败仍走既有 ensureProxy 重试（3 次/1s）自愈。0=不等待（单测）。
+   */
+  proxyFirstExchangeGraceMs?: number;
   /** 崩溃自愈 Cookie 复用的宽限重试间隔（毫秒，默认 1000；单测注入小值缩短用例耗时） */
   cookieGraceDelayMs?: number;
   /** 启动总超时（毫秒，默认 15000） */
@@ -349,6 +371,13 @@ export type OwnedStopOutcome = 'stopped' | 'handover' | 'no-others' | 'unknown' 
 
 /** 启动总超时默认值（毫秒）——dsh 冷启动约 14s，留 4x 余量覆盖慢机/多实例；按用户决定固定 60s */
 const DEFAULT_START_TIMEOUT_MS = 60000;
+/** 启动阶段单次探测超时默认值（毫秒）：冷启动令牌交换偶发 >3s，运行期仍用 opts.timeoutMs */
+const DEFAULT_STARTUP_PROBE_TIMEOUT_MS = 8000;
+/** 初始探测 foreign 时、回退换端口前的复探默认次数/间隔（毫秒） */
+const DEFAULT_FOREIGN_RECHECK_ATTEMPTS = 2;
+const DEFAULT_FOREIGN_RECHECK_DELAY_MS = 750;
+/** 捕获启动令牌后首次建代理（令牌交换）前的宽限默认值（毫秒） */
+const DEFAULT_PROXY_FIRST_EXCHANGE_GRACE_MS = 500;
 /** 「崩溃后换端口重启」的最大轮数（防死循环；超过后报启动崩溃） */
 const PORT_FALLBACK_MAX_ROUNDS = 3;
 /** ensureProxy 失败重试次数 */
@@ -418,6 +447,12 @@ export class ServiceManager {
   private proxy: DshProxyLike | null = null;
   /** 代理对应的令牌（重建判据：令牌/端口变化时重启代理并重新交换） */
   private proxyKey: string | null = null;
+  /**
+   * 代理代次：stopProxy 每次递增；ensureProxy 在 await proxy.start() 前记录，
+   * 完成时代次已变（期间被 stopProxy/新一轮重建接管）则丢弃本次实例并停止它，
+   * 消除 ensureProxy 与 stopProxy 的竞态（否则慢启动的代理会在 stop 之后被挂回 this.proxy）。
+   */
+  private proxyGeneration = 0;
   /** 配置中设定的原始端口（不含运行时 fallback），reconfigure 用来判定端口是否真正变更 */
   private originalPort: number;
   private disposed = false;
@@ -638,10 +673,37 @@ export class ServiceManager {
    * 自启实例令牌优先，其次 externalToken；无令牌时带上已生效的会话 Cookie（Cookie 复用实例，
    * 否则会被判 dsh-unauthenticated 而错走冲突决策）。
    */
-  private async probeTarget(): Promise<ProbeResult> {
+  private async probeTarget(timeoutMs: number = this.opts.timeoutMs): Promise<ProbeResult> {
     const token = this.authToken ?? this.opts.externalToken ?? undefined;
     const cookie = token ? undefined : this.sessionCookie ?? undefined;
-    return this.deps.probeService(this.opts.host, this.opts.port, this.opts.timeoutMs, token, cookie);
+    return this.deps.probeService(this.opts.host, this.opts.port, timeoutMs, token, cookie);
+  }
+
+  /** 启动阶段探测超时：冷启动/重启窗口放宽，运行期沿用 opts.timeoutMs（快速失败） */
+  private startupProbeTimeout(): number {
+    const v = this.opts.startupProbeTimeoutMs;
+    return v !== undefined && v > 0 ? v : DEFAULT_STARTUP_PROBE_TIMEOUT_MS;
+  }
+
+  /**
+   * 初始探测为 foreign 时、回退换端口前的短间隔复探确认。
+   * 启动中的 DSH（带令牌探测收到无 dsh 标记的 401）与端口被真实占用在探测结果上同为
+   * foreign；若不复探，正在启动的 DSH 会被误判为占用而触发无谓的换端口。
+   * 复探确认到 dsh/dsh-unauthenticated 以外的结果（down/仍 foreign）返回 null，
+   * 调用方按原语义继续（后者才真正走换端口）。被人为叫停同样返回 null。
+   */
+  private async confirmForeignBeforeFallback(): Promise<ProbeResult | null> {
+    const attempts = this.deps.foreignRecheckAttempts ?? DEFAULT_FOREIGN_RECHECK_ATTEMPTS;
+    if (attempts <= 0) return null;
+    const delayMs = this.deps.foreignRecheckDelayMs ?? DEFAULT_FOREIGN_RECHECK_DELAY_MS;
+    for (let i = 1; i <= attempts; i++) {
+      if (delayMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+      if (this.stopRequested) return null;
+      const result = await this.probeTarget(this.startupProbeTimeout());
+      this.deps.log(`[process] 初始探测 foreign，回退前复探（${i}/${attempts}）${this.opts.host}:${this.opts.port} → ${result}`);
+      if (result !== 'foreign') return result;
+    }
+    return null;
   }
 
   /** 清除端口冲突放弃记忆（面板重连 / 显式重试时调用） */
@@ -1054,8 +1116,18 @@ export class ServiceManager {
       } else {
         // 探测令牌：自启子进程解析出的令牌优先；未配置/未解析时用外部令牌（复用终端已启动的实例）；
         // 无令牌时带会话 Cookie（Cookie 复用实例）
-        probe = await this.probeTarget();
+        probe = await this.probeTarget(this.startupProbeTimeout());
         this.deps.log(`[process] 初始探测 ${this.opts.host}:${this.opts.port} → ${probe}（令牌：${this.authToken ? '自启实例令牌' : this.opts.externalToken ? 'externalToken' : '无'}）`);
+      }
+      if (probe === 'foreign' && this.opts.autoStart) {
+        // 启动中的 DSH 会短暂表现为 foreign（带令牌探测收到无 dsh 标记的 401）：
+        // 回退换端口前短间隔复探确认，命中 dsh/dsh-unauthenticated 则保留当前端口继续处理。
+        const confirmed = await this.confirmForeignBeforeFallback();
+        if (confirmed !== null) {
+          this.deps.log(`[process] 复探确认端口 ${this.opts.port} 上是 ${confirmed}（非真实占用），保留当前端口继续处理`);
+          probe = confirmed;
+        }
+        if (this.stopRequested) return this.getSnapshot();
       }
       if (probe === 'dsh') {
         // 已有服务在跑：直接复用（外部实例需配置 externalToken 才能通过探测；自启实例走等待循环）
@@ -1066,7 +1138,7 @@ export class ServiceManager {
           this.authToken === null &&
           this.opts.externalToken === undefined &&
           this.sessionCookie !== null &&
-          (await this.tryReuseWithLastToken())
+          (await this.tryReuseWithLastToken(this.startupProbeTimeout()))
         ) {
           return this.getSnapshot();
         }
@@ -1091,10 +1163,10 @@ export class ServiceManager {
         // 多窗口隔离：优先用共享的 lastLaunchToken 做一次令牌交换，建立本窗口自己的
         // 会话 Cookie/登录 peer（DSH 单 peer 单 mux，复用共享 Cookie 会让后开窗口 409）。
         // 仅当 lastToken 不存在/失效（exchange 401）时，才回退共享 Cookie 复用。
-        if (await this.tryReuseWithLastToken()) return this.getSnapshot();
+        if (await this.tryReuseWithLastToken(this.startupProbeTimeout())) return this.getSnapshot();
         if (this.stopRequested) return this.getSnapshot(); // 令牌探测期间被叫停
         this.deps.log(`[process] ${this.opts.host}:${this.opts.port} 疑似其他终端/窗口启动的 dsh web（未认证 401），尝试以持久化会话 Cookie 复用`);
-        if (await this.tryReuseWithCookie()) return this.getSnapshot();
+        if (await this.tryReuseWithCookie(this.startupProbeTimeout())) return this.getSnapshot();
         if (this.stopRequested) return this.getSnapshot(); // Cookie 探测期间被叫停
         // Cookie 复用落空 → 强制决策（仅 autoStart=true 弹窗；false 保持 err.portOccupied 语义）。
         // 未注入决策回调时维持旧行为：直接走下方「自动换端口」回退。
@@ -1257,6 +1329,18 @@ export class ServiceManager {
           );
         } else {
           void (async () => {
+            // bridge 重启窗口：新 dsh 打印令牌行时鉴权页/BOOT 仍在初始化，立即交换会得到
+            // 非 303/无 dsh-auth cookie。留出极短宽限（可注入 0 关闭，避免测试悬挂定时器）；
+            // 等待期间若已停止/重启或令牌被更新，本轮直接作废（交给新一轮处理）。
+            const grace = this.deps.proxyFirstExchangeGraceMs ?? DEFAULT_PROXY_FIRST_EXCHANGE_GRACE_MS;
+            if (grace > 0) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, grace);
+                timer.unref?.();
+              });
+            }
+            if (this.disposed || this.stopRequested) return;
+            if (this.authToken !== token) return;
             await this.ensureProxy();
             if (this.snapshot.state === 'ready') {
               this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
@@ -1306,7 +1390,7 @@ export class ServiceManager {
         //   c. 其余 → 启动崩溃。
         this.child = null;
         this.authToken = null; // 子进程已退出，其令牌随之失效；残留实例是别的进程，令牌未知
-        const reuse = await this.deps.probeService(this.opts.host, this.opts.port, this.opts.timeoutMs, this.authToken ?? undefined);
+        const reuse = await this.deps.probeService(this.opts.host, this.opts.port, this.startupProbeTimeout(), this.authToken ?? undefined);
         this.deps.log(`[process] 子进程退出后的自愈探测 ${this.opts.host}:${this.opts.port} → ${reuse}`);
         // 自愈探测期间被叫停：保留 stop() 已设置的状态（idle），绝不覆盖为 failed
         if (this.stopRequested) return this.getSnapshot();
@@ -1321,7 +1405,7 @@ export class ServiceManager {
           // 把会话 Cookie 持久化到共享存储——本进程崩溃通常晚于对方绑定数秒（Cookie
           // 多半已就绪），先以 Cookie 复用（含宽限重试，吸收「绑定→发布」的短暂窗口
           // 与跨窗口存储同步延迟）；落空则与主路径一致走强制三选一决策（不静默换端口）。
-          if (await this.tryReuseWithCookieGrace()) return this.getSnapshot();
+          if (await this.tryReuseWithCookieGrace(this.startupProbeTimeout())) return this.getSnapshot();
           if (this.stopRequested) return this.getSnapshot(); // 宽限重试期间被叫停
           if (this.opts.autoStart) {
             const decision = await this.resolvePortConflict();
@@ -1354,7 +1438,7 @@ export class ServiceManager {
         this.set({ state: 'failed', error: 'err.startCrashed' });
         return this.getSnapshot();
       }
-      const result = await this.deps.probeService(this.opts.host, this.opts.port, this.opts.timeoutMs, this.authToken ?? undefined);
+      const result = await this.deps.probeService(this.opts.host, this.opts.port, this.startupProbeTimeout(), this.authToken ?? undefined);
       if (result === 'dsh') {
         // 就绪前先确保面板嵌入代理就绪（新版 dsh 需代理注入会话 Cookie；失败则回退直连并记日志）
         await this.ensureProxy();
@@ -1382,7 +1466,7 @@ export class ServiceManager {
    * 探测命中（200 + __DSH_BOOT__）→ 以该 Cookie 建面板代理进入 ready；
    * Cookie 陈旧（探测仍 401）或实例不在 → 清除存储并返回 false（调用方继续引导 + 换端口回退）。
    */
-  private async tryReuseWithCookie(): Promise<boolean> {
+  private async tryReuseWithCookie(timeoutMs: number = this.opts.timeoutMs): Promise<boolean> {
     const store = this.deps.cookieStore;
     if (!store) return false;
     let cookie: string | null = null;
@@ -1400,7 +1484,7 @@ export class ServiceManager {
     // 只记录 Cookie 名（dsh-auth-*），不落凭据值
     this.deps.log(`[process] 读取持久化会话 Cookie（${this.opts.host}:${this.opts.port}）：命中 ${cookie.split('=')[0]}`);
     const result = await this.deps.probeService(
-      this.opts.host, this.opts.port, this.opts.timeoutMs, undefined, cookie,
+      this.opts.host, this.opts.port, timeoutMs, undefined, cookie,
     );
     this.deps.log(`[process] 以持久化会话 Cookie 探测 ${this.opts.host}:${this.opts.port} → ${result}`);
     if (result !== 'dsh') {
@@ -1431,12 +1515,12 @@ export class ServiceManager {
    * 跨窗口 globalState 同步亦有延迟——首次读取落空时在宽限窗口内重试，
    * 仍落空返回 false（调用方继续引导 + 换端口回退，保持既有行为）。
    */
-  private async tryReuseWithCookieGrace(): Promise<boolean> {
+  private async tryReuseWithCookieGrace(timeoutMs: number = this.opts.timeoutMs): Promise<boolean> {
     const delayMs = this.deps.cookieGraceDelayMs ?? COOKIE_REUSE_GRACE_DELAY_MS;
     for (let attempt = 1; attempt <= COOKIE_REUSE_GRACE_ATTEMPTS; attempt++) {
       // 多窗口隔离：优先生成独立令牌 peer，再回退共享 Cookie（与主路径顺序一致）
-      if (await this.tryReuseWithLastToken()) return true;
-      if (await this.tryReuseWithCookie()) return true;
+      if (await this.tryReuseWithLastToken(timeoutMs)) return true;
+      if (await this.tryReuseWithCookie(timeoutMs)) return true;
       if (this.stopRequested) return false; // 宽限等待期间被叫停：不再重试
       if (attempt < COOKIE_REUSE_GRACE_ATTEMPTS && delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
@@ -1583,7 +1667,7 @@ export class ServiceManager {
    * 1) 探测失败即 forgetLastToken()（存储级：下次不再读到同一值）；
    * 2) lastTokenTried 会话级 Set（防「存储清除失败 → 同 token 反复自动重试」）。
    */
-  private async tryReuseWithLastToken(): Promise<boolean> {
+  private async tryReuseWithLastToken(timeoutMs: number = this.opts.timeoutMs): Promise<boolean> {
     const store = this.deps.lastTokenStore;
     if (!store) return false;
     // 若配置关闭，先执行一次性清除（避免旧值残留），之后不再进入
@@ -1608,7 +1692,7 @@ export class ServiceManager {
     }
     this.deps.log(`[process] 读取最后一次启动令牌（${this.opts.host}:${this.opts.port}），尝试自动重连`);
     const result = await this.deps.probeService(
-      this.opts.host, this.opts.port, this.opts.timeoutMs, token,
+      this.opts.host, this.opts.port, timeoutMs, token,
     );
     this.deps.log(`[process] 以最后一次启动令牌探测 ${this.opts.host}:${this.opts.port} → ${result}`);
     if (result !== 'dsh') {
@@ -1822,6 +1906,9 @@ export class ServiceManager {
       : `cookie@${this.opts.host}:${this.opts.port}`;
     if (this.proxy && this.proxyKey === key) return;
     await this.stopProxy();
+    // 记录本轮代次：await proxy.start() 期间若 stopProxy 被调用（停止/重启/意外退出），
+    // 代次变化 → 本次启动完成的实例不再挂回 this.proxy（否则会在 stop 之后复活悬挂代理）。
+    const generation = this.proxyGeneration;
     const factory = this.deps.proxyFactory ?? createDefaultProxyFactory(this.deps.log);
     for (let attempt = 1; attempt <= PROXY_RETRY_ATTEMPTS; attempt++) {
       try {
@@ -1834,6 +1921,15 @@ export class ServiceManager {
           storageSnapshotGetter: this.deps.storageSnapshotGetter,
         });
         await proxy.start();
+        if (this.proxyGeneration !== generation) {
+          this.deps.log('[proxy] 代理启动完成前已被停止/替换，丢弃本次实例（避免悬挂代理与错位 proxyKey）');
+          try {
+            await proxy.stop();
+          } catch (err) {
+            this.deps.log(`[proxy] 丢弃过期代理时停止失败: ${String(err)}`);
+          }
+          return;
+        }
         this.proxy = proxy;
         this.proxyKey = key;
         this.deps.log(`[proxy] 面板嵌入代理已启动: ${proxy.url}（webview 无 Cookie 访问）`);
@@ -1843,6 +1939,7 @@ export class ServiceManager {
         }
         return;
       } catch (err) {
+        if (this.proxyGeneration !== generation) return; // 已被新一轮接管：勿清空新代理/继续重试
         this.proxy = null;
         this.proxyKey = null;
         if (attempt < PROXY_RETRY_ATTEMPTS) {
@@ -1855,8 +1952,9 @@ export class ServiceManager {
     }
   }
 
-  /** 停止面板嵌入代理（幂等） */
+  /** 停止面板嵌入代理（幂等）；代次递增使进行中的 ensureProxy 结果作废 */
   private async stopProxy(): Promise<void> {
+    this.proxyGeneration += 1;
     const proxy = this.proxy;
     this.proxy = null;
     this.proxyKey = null;
