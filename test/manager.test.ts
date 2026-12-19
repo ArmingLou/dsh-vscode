@@ -2653,3 +2653,95 @@ test('lastToken 探测返回 dsh-unauthenticated → 令牌被清除', async () 
   assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, 'dsh 明确拒绝应删除持久化令牌');
   h.manager.dispose();
 });
+
+// —— 多窗口：优先 lastLaunchToken 建立独立 peer（避免共享 Cookie → mux 409） ——
+
+test('多窗口：存在 lastLaunchToken 时优先 exchange 建立独立 peer，而非复用共享 Cookie', async () => {
+  const h = makeHarness();
+  h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-shared=1');
+  h.tokenJar.set('127.0.0.1:3080', 'SHARED-TOKEN');
+  // 首次无凭据探测 401 → 优先 lastToken 探测（303 交换）→ dsh
+  h.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.equal(h.probeTokens[1], 'SHARED-TOKEN', '第二次探测应带 lastLaunchToken');
+  assert.equal(h.proxyCreations[0]?.token, 'SHARED-TOKEN', '代理应走令牌交换（新 peer）');
+  assert.equal(h.proxyCreations[0]?.initialCookie, undefined, '不应预置共享 Cookie');
+  assert.equal(
+    h.cookieJar.get('127.0.0.1:3080'),
+    'session-SHARED-TOKEN',
+    '本窗口 exchange 得到的 Cookie 应写回共享存储',
+  );
+  h.manager.dispose();
+});
+
+test('多窗口：lastLaunchToken 失效（401）时清除并回退共享 Cookie 复用', async () => {
+  const h = makeHarness();
+  h.cookieJar.set('127.0.0.1:3080', 'dsh-auth-shared=1');
+  h.tokenJar.set('127.0.0.1:3080', 'STALE-TOKEN');
+  // 首探 401 → lastToken 探测仍 401（失效）→ 清除令牌 → 共享 Cookie 探测命中
+  h.probeQueue = ['dsh-unauthenticated', 'dsh-unauthenticated', 'dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, '失效 lastToken 应被清除');
+  assert.equal(h.proxyCreations[0]?.token, '', '回退 Cookie 模式：代理不走令牌交换');
+  assert.equal(h.proxyCreations[0]?.initialCookie, 'dsh-auth-shared=1', '回退时使用共享 Cookie');
+  h.manager.dispose();
+});
+
+test('多窗口：两个窗口各自 exchange 得到独立 Cookie，共享存储最后写不覆盖各代理内存 Cookie', async () => {
+  const cookieJar = new Map<string, string>();
+  const tokenJar = new Map<string, string>();
+  tokenJar.set('127.0.0.1:3080', 'SHARED-TOKEN');
+  cookieJar.set('127.0.0.1:3080', 'dsh-auth-old=1');
+  const cookieStore: NonNullable<ManagerDeps['cookieStore']> = {
+    load: (host, port) => cookieJar.get(`${host}:${port}`) ?? null,
+    save: (host, port, cookie) => { cookieJar.set(`${host}:${port}`, cookie); },
+    clear: (host, port) => { cookieJar.delete(`${host}:${port}`); },
+  };
+  const lastTokenStore: NonNullable<ManagerDeps['lastTokenStore']> = {
+    load: (host, port) => tokenJar.get(`${host}:${port}`) ?? null,
+    save: (host, port, token) => { tokenJar.set(`${host}:${port}`, token); },
+    clear: (host, port) => { tokenJar.delete(`${host}:${port}`); },
+  };
+  interface RecordedProxy {
+    url: string;
+    sessionCookie: string | null;
+    start(): Promise<void>;
+    stop(): Promise<void>;
+    setToken(t: string): Promise<void>;
+  }
+  let seq = 0;
+  const makeFactory = (sink: RecordedProxy[]): NonNullable<ManagerDeps['proxyFactory']> =>
+    () => {
+      seq += 1;
+      const proxy: RecordedProxy = {
+        url: `http://127.0.0.1:${60000 + seq}/`,
+        sessionCookie: `peer-session-${seq}`,
+        start: async () => undefined,
+        stop: async () => undefined,
+        setToken: async () => undefined,
+      };
+      sink.push(proxy);
+      return proxy;
+    };
+  const proxiesA: RecordedProxy[] = [];
+  const proxiesB: RecordedProxy[] = [];
+
+  const a = makeHarness(undefined, { cookieStore, lastTokenStore, proxyFactory: makeFactory(proxiesA) });
+  a.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const sa = await a.manager.ensureRunning();
+  const b = makeHarness(undefined, { cookieStore, lastTokenStore, proxyFactory: makeFactory(proxiesB) });
+  b.probeQueue = ['dsh-unauthenticated', 'dsh'];
+  const sb = await b.manager.ensureRunning();
+
+  assert.equal(sa.state, 'ready');
+  assert.equal(sb.state, 'ready');
+  assert.equal(proxiesA.length, 1);
+  assert.equal(proxiesB.length, 1);
+  assert.notEqual(proxiesA[0].sessionCookie, proxiesB[0].sessionCookie, '两窗口应各自 exchange 得到不同 Cookie/peer');
+  assert.equal(proxiesA[0].sessionCookie, 'peer-session-1', 'A 的代理内存 Cookie 不被 B 覆盖');
+  assert.equal(cookieJar.get('127.0.0.1:3080'), 'peer-session-2', '共享存储为最后写（已知小竞态，仅持久化值）');
+  a.manager.dispose();
+  b.manager.dispose();
+});

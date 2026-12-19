@@ -13,8 +13,11 @@
 //   webview 只面对代理：无重定向、无 Set-Cookie、全程 200，完全不依赖浏览器 Cookie。
 
 import { createServer, request as httpRequest, type IncomingMessage, type RequestOptions, type ServerResponse } from 'node:http';
+import { createHash, randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
+import { WsTunnel, WsDialError, type WsDialResult } from './ws-tunnel';
+import { WS_SHIM_JS } from './ws-shim';
 
 /** 转发目标（dsh 服务地址） */
 export interface DshProxyTarget {
@@ -46,6 +49,16 @@ export interface DshProxyOptions {
    * 避免启动时快照被固化导致已删除的标记在 iframe 重载后"复活"。
    */
   storageSnapshotGetter?: () => Record<string, string>;
+  /**
+   * WebSocket-over-HTTP 隧道参数（RSCode/WebKit 下绕开 mixed content 拦截）：
+   * holdMs 为长轮询最长挂起时间，idleMs 为无活动会话回收时间。仅测试/调优用，默认可不传。
+   */
+  wsHoldMs?: number;
+  wsIdleMs?: number;
+  /** 隧道单个 HTTP 请求体上限（默认 8MB） */
+  wsMaxBodyBytes?: number;
+  /** 隧道 self-upgrade 连接超时毫秒（默认 8000；Bun 下 upgrade 可能不触发，必须有兜底） */
+  wsDialTimeoutMs?: number;
   log?: (line: string) => void;
 }
 
@@ -68,6 +81,16 @@ const STRIP_REQUEST_HEADERS = new Set([
 /** 代理虚拟路径前缀（/__dsh_vscode/*）：不走上游转发，由代理本地生成 */
 const VIRTUAL_PATH_PREFIX = '/__dsh_vscode/';
 
+/**
+ * 原生 WS 升级遇到上游 409（已有 mux）的重试次数与基础退避（与隧道侧保持一致）。
+ * 多窗口若共享同一 peer，后开窗口的 /api/remote.mux 会被上游拒绝为 409——旧连接释放
+ * 存在短暂窗口，初试之外最多重试 3 次，退避 100/200/300ms（异步 setTimeout，不阻塞事件循环）。
+ */
+const UPGRADE_CONFLICT_RETRIES = 3;
+const UPGRADE_CONFLICT_BACKOFF_MS = 150;
+/** 单次原生 upgrade 尝试的上游超时（含 DSH 卡住/无响应） */
+const UPGRADE_ATTEMPT_TIMEOUT_MS = 10_000;
+
 /** 不原样回传的响应头（Node 自行管理连接/分块；Set-Cookie 对 webview 无意义且会误导） */
 const STRIP_RESPONSE_HEADERS = new Set([
   'set-cookie', 'connection', 'proxy-connection', 'keep-alive', 'transfer-encoding',
@@ -88,6 +111,8 @@ export class DshProxy {
    * closeAllConnections 关不掉它们，stop() 前必须显式销毁，否则 server.close() 永久等待。
    */
   private upgradedSockets = new Set<Duplex>();
+  /** WebSocket-over-HTTP 隧道（端口确定后创建；stop 时销毁） */
+  private tunnel: WsTunnel | null = null;
 
   constructor(private opts: DshProxyOptions) {}
 
@@ -159,6 +184,14 @@ export class DshProxy {
         });
       });
     }
+    // 端口确定后创建隧道路由：上游连接走 self-upgrade，复用 forwardUpgrade 的 Cookie/401 重试逻辑。
+    this.tunnel = new WsTunnel((path) => this.dialWsUpgrade(path), {
+      log: this.opts.log,
+      holdMs: this.opts.wsHoldMs,
+      idleMs: this.opts.wsIdleMs,
+      maxBodyBytes: this.opts.wsMaxBodyBytes,
+      origin: `http://127.0.0.1:${this.port}`,
+    });
   }
 
   /** 停止：立即断开既有连接（含 keep-alive 与已升级的 WebSocket），避免 close() 挂起等待 */
@@ -168,6 +201,8 @@ export class DshProxy {
     this.cookie = null;
     // 只重置运行态端口，不清配置端口（opts.proxyPort 保留供下次 start 使用）
     this.port = 0;
+    this.tunnel?.dispose();
+    this.tunnel = null;
     for (const s of this.upgradedSockets) s.destroy();
     this.upgradedSockets.clear();
     if (!server) return;
@@ -211,14 +246,14 @@ export class DshProxy {
 
   /** 转发一个 webview 请求；返回是否成功写出响应（401 会话失效时返回 false） */
   private async forward(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    // 虚拟路径拦截（restore.js / ws-shim.js / WS 隧道）：代理本地处理，不依赖上游会话
+    if ((req.url ?? '/').startsWith(VIRTUAL_PATH_PREFIX)) {
+      this.serveVirtualPath(req, res);
+      return;
+    }
     if (this.cookie === null) {
       res.writeHead(502);
       res.end('dsh proxy: no session cookie');
-      return;
-    }
-    // 虚拟路径拦截：代理本地生成，不走上游
-    if ((req.url ?? '/').startsWith(VIRTUAL_PATH_PREFIX)) {
-      this.serveVirtualPath(req, res);
       return;
     }
     const makeOptions = (): RequestOptions => ({
@@ -251,6 +286,17 @@ export class DshProxy {
    * 上游拒绝（401/403）→ 把上游的 HTTP 错误响应回传给 webview；401 时重新交换后重试一次。
    */
   private async forwardUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    // 一旦进入 upgrade 分支，该 socket 已脱离 http server 连接管理（即使握手尚未完成）；
+    // 必须立即登记并在 close 时移除，否则 stop() 时 closeAllConnections 关不到它，
+    // 会让 server.close() 永久等待（例如自升级超时、上游无响应）。
+    this.upgradedSockets.add(socket);
+    socket.on('close', () => this.upgradedSockets.delete(socket));
+    if (!this.isUpgradeOriginAllowed(req.headers.origin)) {
+      // 与隧道端点一致：浏览器 Origin 必须是本代理 origin；缺省放行以支持自连/非浏览器客户端
+      this.opts.log?.(`[proxy] WebSocket 升级 Origin 被拒绝: ${String(req.headers.origin)}`);
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
     if (this.cookie === null) {
       socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
       return;
@@ -267,12 +313,31 @@ export class DshProxy {
         upgrade: 'websocket',
       },
     });
-    const attempt = (): Promise<boolean> =>
+    type UpgradeOutcome =
+      | { kind: 'done' }
+      | { kind: 'retry'; status: number; body: Buffer };
+    const attempt = (): Promise<UpgradeOutcome> =>
       new Promise((resolve) => {
         const upstream = httpRequest(makeOptions());
         let settled = false;
-        upstream.on('upgrade', (upRes, upSocket, upHead) => {
+        let timer: NodeJS.Timeout | null = null;
+        const finish = (outcome: UpgradeOutcome): void => {
+          if (settled) return;
           settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          resolve(outcome);
+        };
+        // 单次尝试超时：上游 hang 时销毁请求并返回 504，避免客户端长期 CONNECTING
+        timer = setTimeout(() => {
+          try { upstream.destroy(); } catch { /* ignore */ }
+          writeUpgradeFailure(socket, 504, Buffer.alloc(0));
+          finish({ kind: 'done' });
+        }, UPGRADE_ATTEMPT_TIMEOUT_MS);
+        timer.unref?.();
+        upstream.on('upgrade', (upRes, upSocket, upHead) => {
           // 手写 101 响应：把上游的 Sec-WebSocket-Accept（及可选扩展/子协议）回传
           const lines = [
             'HTTP/1.1 101 Switching Protocols',
@@ -289,7 +354,9 @@ export class DshProxy {
           if (upHead.length > 0) socket.write(upHead);
           upSocket.pipe(socket);
           socket.pipe(upSocket);
-          // 任一侧断开/出错 → 销毁另一侧，防泄漏
+          // 任一侧断开/出错 → 销毁另一侧，防泄漏。
+          // Node 的升级 socket 可能是 allowHalfOpen：对端只发 FIN（end）时不会自动 close，
+          // 必须同时监听 'end' 并强制 destroy，否则上游 mux socket 会残留（DSH 409）。
           const teardown = (): void => {
             this.upgradedSockets.delete(socket);
             this.upgradedSockets.delete(upSocket);
@@ -299,58 +366,68 @@ export class DshProxy {
           this.upgradedSockets.add(socket);
           this.upgradedSockets.add(upSocket);
           socket.on('close', teardown);
+          socket.on('end', teardown);
+          socket.on('error', teardown);
           upSocket.on('close', teardown);
-          resolve(true);
+          upSocket.on('end', teardown);
+          upSocket.on('error', teardown);
+          finish({ kind: 'done' });
         });
         upstream.on('response', (upRes) => {
-          // 上游未接受升级（如 401/403）：把上游响应原样转回 webview 的 raw socket
-          settled = true;
+          // 上游未接受升级（如 401/409/403）：读取响应体后交给外层决定重试或透传
           const chunks: Buffer[] = [];
           upRes.on('data', (c: Buffer) => chunks.push(c));
           upRes.on('end', () => {
             const status = upRes.statusCode ?? 502;
-            if (status === 401) {
-              // 会话失效：不写响应，交给外层「重新交换后重试」（同一 socket 再升级一次）
-              resolve(false);
+            if (status === 401 || status === 409) {
+              // 可重试状态：不写响应，交给外层「重新交换/退避后重试」（同一 socket 再升级一次）
+              finish({ kind: 'retry', status, body: Buffer.concat(chunks) });
               return;
             }
-            const reason = status === 403 ? 'Forbidden' : 'Bad Gateway';
-            const body = Buffer.concat(chunks);
-            socket.end(
-              `HTTP/1.1 ${String(status)} ${reason}\r\nConnection: close\r\n` +
-              `Content-Type: text/plain; charset=utf-8\r\n` +
-              `Content-Length: ${String(body.length)}\r\n\r\n` +
-              body.toString('utf8'),
-            );
-            resolve(true);
+            writeUpgradeFailure(socket, status, Buffer.concat(chunks));
+            finish({ kind: 'done' });
           });
           upRes.on('error', () => {
-            socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-            resolve(true);
+            writeUpgradeFailure(socket, 502, Buffer.alloc(0));
+            finish({ kind: 'done' });
           });
         });
         upstream.on('error', () => {
           if (!settled) {
-            socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
-            resolve(true);
+            writeUpgradeFailure(socket, 502, Buffer.alloc(0));
+            finish({ kind: 'done' });
           }
         });
         // webview 提前断开 → 取消上游升级
         socket.on('close', () => upstream.destroy());
         upstream.end();
       });
-    if (await attempt()) return;
-    // 401（会话失效）：重新交换后重试一次；仍失败则回 401（与上游一致）
-    this.opts.log?.('[proxy] WebSocket 升级 401，重新交换会话 Cookie 后重试');
-    if (this.cookie !== null && (await this.exchange())) {
-      if (await attempt()) return;
+
+    let exchanged = false;
+    let finalStatus = 0;
+    let finalBody: Buffer = Buffer.alloc(0);
+    for (let attemptIndex = 0; attemptIndex <= UPGRADE_CONFLICT_RETRIES; attemptIndex++) {
+      const outcome = await attempt();
+      if (outcome.kind === 'done') return;
+      finalStatus = outcome.status;
+      finalBody = outcome.body;
+      if (outcome.status === 401 && !exchanged) {
+        exchanged = true;
+        // 会话失效：重新交换后重试一次
+        this.opts.log?.('[proxy] WebSocket 升级 401，重新交换会话 Cookie 后重试');
+        if (this.cookie !== null && (await this.exchange())) continue;
+        break;
+      }
+      if (outcome.status === 409 && attemptIndex < UPGRADE_CONFLICT_RETRIES) {
+        // DSH 单 peer 单 mux：旧连接（其他窗口/崩溃前残留）尚未释放，短暂退避重试
+        const delay = UPGRADE_CONFLICT_BACKOFF_MS * (attemptIndex + 1);
+        this.opts.log?.(`[proxy] WebSocket 升级 409（已有 mux），${String(delay)}ms 后重试 (${String(attemptIndex + 1)}/${String(UPGRADE_CONFLICT_RETRIES)})`);
+        await new Promise<void>((r) => setTimeout(r, delay));
+        continue;
+      }
+      break;
     }
-    if (!socket.destroyed) {
-      socket.end(
-        'HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n' +
-        'Content-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\n\r\nunauthorized',
-      );
-    }
+    if (!socket.destroyed) writeUpgradeFailure(socket, finalStatus || 502, finalBody);
   }
 
   /** 把 req 管道转发给上游并把响应管道回给 res；401 时消费掉响应体并返回 false */
@@ -410,7 +487,11 @@ export class DshProxy {
     upRes.on('data', (c: Buffer) => chunks.push(c));
     upRes.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
-      const injectTag = '<script src="/__dsh_vscode/restore.js"></script>';
+      // ws-shim.js 必须在 restore.js 之前执行，更必须在 DSH 模块脚本之前：
+      // 它在 document-start 替换 window.WebSocket（仅 WebKit 环境），让 DSH 建流走 HTTP 隧道。
+      const injectTag =
+        '<script src="/__dsh_vscode/ws-shim.js"></script>' +
+        '<script src="/__dsh_vscode/restore.js"></script>';
       const headMatch = /<head[^>]*>/i.exec(raw);
       let body: string;
       if (headMatch) {
@@ -443,10 +524,12 @@ export class DshProxy {
     });
   }
 
-  /** 处理虚拟路径请求（/__dsh_vscode/*）：目前仅 restore.js */
+  /** 处理虚拟路径请求（/__dsh_vscode/*）：restore.js、ws-shim.js 与 WS 隧道端点 */
   private serveVirtualPath(req: IncomingMessage, res: ServerResponse): void {
-    const url = req.url ?? '/';
-    if (url === `${VIRTUAL_PATH_PREFIX}restore.js`) {
+    const raw = req.url ?? '/';
+    const queryAt = raw.indexOf('?');
+    const pathname = queryAt >= 0 ? raw.slice(0, queryAt) : raw;
+    if (pathname === `${VIRTUAL_PATH_PREFIX}restore.js`) {
       const js = this.generateRestoreJs();
       res.writeHead(200, {
         'content-type': 'application/javascript; charset=utf-8',
@@ -456,8 +539,99 @@ export class DshProxy {
       res.end(js);
       return;
     }
+    if (pathname === `${VIRTUAL_PATH_PREFIX}ws-shim.js`) {
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': String(Buffer.byteLength(WS_SHIM_JS, 'utf8')),
+      });
+      res.end(WS_SHIM_JS);
+      return;
+    }
+    // WebSocket-over-HTTP 隧道：/__dsh_vscode/ws/{open,recv,send,close}
+    if (this.tunnel !== null && this.tunnel.handle(req, res)) return;
     res.writeHead(404);
     res.end('not found');
+  }
+
+  /**
+   * 为本隧道建立上游 WebSocket 连接：连回代理自身（loopback）发 HTTP Upgrade，
+   * 完全复用 forwardUpgrade 的 Cookie 注入、Host 改写与 401 重新交换逻辑，
+   * 避免在隧道里重复实现认证。返回已进入 101 的 socket 与残留 head。
+   */
+  /** 原生 WS 升级 Origin 门禁：缺省放行；存在时必须为代理自身 origin（兼容 localhost 同端口） */
+  private isUpgradeOriginAllowed(origin: string | undefined): boolean {
+    if (origin === undefined || origin === 'null') return true;
+    if (origin === `http://127.0.0.1:${this.port}`) return true;
+    return origin === `http://localhost:${this.port}`;
+  }
+
+  private dialWsUpgrade(path: string): Promise<WsDialResult> {
+    return new Promise((resolve, reject) => {
+      const key = randomBytes(16).toString('base64');
+      const expectedAccept = createHash('sha1')
+        .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+        .digest('base64');
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+      let upgradedSocket: Duplex | null = null;
+      const settle = (err: Error | null, result?: WsDialResult): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (err !== null) {
+          try { upstream.destroy(); } catch { /* ignore */ }
+          if (upgradedSocket !== null) {
+            try { upgradedSocket.destroy(); } catch { /* ignore */ }
+          }
+          reject(err);
+          return;
+        }
+        if (result !== undefined) resolve(result);
+      };
+      const upstream = httpRequest({
+        host: '127.0.0.1',
+        port: this.port,
+        path,
+        method: 'GET',
+        headers: {
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-key': key,
+          'sec-websocket-version': '13',
+        },
+      });
+      // 超时兜底：Bun 1.3.x 下客户端 http.request 的 upgrade 事件可能永不触发，
+      // 不设超时会永久挂起并泄漏自连接 socket。
+      timer = setTimeout(() => {
+        settle(new WsDialError(`ws upgrade timeout after ${String(this.opts.wsDialTimeoutMs ?? 8000)}ms`, 0));
+      }, this.opts.wsDialTimeoutMs ?? 8000);
+      timer.unref?.();
+      upstream.on('upgrade', (upRes, socket, head) => {
+        upgradedSocket = socket;
+        if (upRes.headers['sec-websocket-accept'] !== expectedAccept) {
+          settle(new WsDialError('invalid Sec-WebSocket-Accept', 0));
+          return;
+        }
+        settle(null, { socket, head });
+      });
+      upstream.on('response', (upRes) => {
+        const status = upRes.statusCode ?? 0;
+        upRes.resume();
+        settle(new WsDialError(`ws upgrade rejected: HTTP ${String(status)}`, status));
+      });
+      upstream.on('error', (err) => {
+        settle(err instanceof Error ? err : new Error(String(err)));
+      });
+      // 连接在升级前被关闭（上游直接断开）：避免 Promise 永久挂起
+      upstream.on('close', () => {
+        settle(new WsDialError('ws upgrade connection closed before handshake', 0));
+      });
+      upstream.end();
+    });
   }
 
   /**
@@ -538,6 +712,28 @@ function forwardResponseHeaders(headers: IncomingMessage['headers']): Record<str
     out[name] = value;
   }
   return out;
+}
+
+/** 把未成功的升级结果写回 webview 的 raw socket（401 重试用尽/409 冲突/其它上游错误） */
+function writeUpgradeFailure(socket: Duplex, status: number, body: Buffer): void {
+  if (socket.destroyed) return;
+  const reason =
+    status === 401 ? 'Unauthorized'
+      : status === 403 ? 'Forbidden'
+        : status === 409 ? 'Conflict'
+          : status === 504 ? 'Gateway Timeout'
+            : 'Bad Gateway';
+  const text = body.length > 0 ? body.toString('utf8') : reason.toLowerCase();
+  try {
+    socket.end(
+      `HTTP/1.1 ${String(status)} ${reason}\r\nConnection: close\r\n` +
+      'Content-Type: text/plain; charset=utf-8\r\n' +
+      `Content-Length: ${String(Buffer.byteLength(text, 'utf8'))}\r\n\r\n` +
+      text,
+    );
+  } catch {
+    socket.destroy();
+  }
 }
 
 /** 管理器依赖注入用的最小代理接口（单测可注入假实现） */

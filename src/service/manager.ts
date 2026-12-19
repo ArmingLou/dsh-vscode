@@ -1060,6 +1060,17 @@ export class ServiceManager {
       if (probe === 'dsh') {
         // 已有服务在跑：直接复用（外部实例需配置 externalToken 才能通过探测；自启实例走等待循环）
         if (this.stopRequested) return this.getSnapshot(); // 探测期间被叫停，不覆盖用户的停止意图
+        // 多窗口隔离：准备以共享 Cookie 复用时，若还有 lastLaunchToken，先交换出本窗口
+        // 自己的 peer（避免两个窗口共享同一登录 peer 导致后开窗口 mux 409）。
+        if (
+          this.authToken === null &&
+          this.opts.externalToken === undefined &&
+          this.sessionCookie !== null &&
+          (await this.tryReuseWithLastToken())
+        ) {
+          return this.getSnapshot();
+        }
+        if (this.stopRequested) return this.getSnapshot(); // 令牌探测期间被叫停
         // 保留已验证的内存令牌：宿主重启后 lastToken 阶梯连上时 authToken 已赋值，
         // 此处若用 externalToken 覆盖成 null 会导致 ensureProxy 无凭据跳过 → 401 白屏；
         // externalToken 场景不变（未配置时仍回退 null）
@@ -1077,12 +1088,14 @@ export class ServiceManager {
         // dsh 实例（其令牌只打印在该进程 stdout，插件拿不到）。先尝试用持久化会话 Cookie 复用
         // （owned=false，不杀他人进程）；复用落空则进入强制三选一决策。
         if (this.stopRequested) return this.getSnapshot(); // 探测期间被叫停
+        // 多窗口隔离：优先用共享的 lastLaunchToken 做一次令牌交换，建立本窗口自己的
+        // 会话 Cookie/登录 peer（DSH 单 peer 单 mux，复用共享 Cookie 会让后开窗口 409）。
+        // 仅当 lastToken 不存在/失效（exchange 401）时，才回退共享 Cookie 复用。
+        if (await this.tryReuseWithLastToken()) return this.getSnapshot();
+        if (this.stopRequested) return this.getSnapshot(); // 令牌探测期间被叫停
         this.deps.log(`[process] ${this.opts.host}:${this.opts.port} 疑似其他终端/窗口启动的 dsh web（未认证 401），尝试以持久化会话 Cookie 复用`);
         if (await this.tryReuseWithCookie()) return this.getSnapshot();
         if (this.stopRequested) return this.getSnapshot(); // Cookie 探测期间被叫停
-        // Cookie 复用落空 → 尝试以最后一次启动令牌自动重连（阶梯第二步）
-        if (await this.tryReuseWithLastToken()) return this.getSnapshot();
-        if (this.stopRequested) return this.getSnapshot(); // 令牌探测期间被叫停
         // Cookie 复用落空 → 强制决策（仅 autoStart=true 弹窗；false 保持 err.portOccupied 语义）。
         // 未注入决策回调时维持旧行为：直接走下方「自动换端口」回退。
         if (this.opts.autoStart) {
@@ -1412,7 +1425,7 @@ export class ServiceManager {
   }
 
   /**
-   * 崩溃自愈场景的 Cookie 复用（带宽限重试）：多窗口同时冷启动时，本窗口子进程因
+   * 崩溃自愈场景的复用（带重试）：多窗口同时冷启动时，本窗口子进程因
    * 端口被「另一窗口刚绑定的 dsh」抢占（EADDRINUSE）而崩溃；对方就绪后会立刻把
    * 会话 Cookie 持久化到共享存储，但「绑定端口 → 发布 Cookie」之间存在短暂窗口，
    * 跨窗口 globalState 同步亦有延迟——首次读取落空时在宽限窗口内重试，
@@ -1421,9 +1434,9 @@ export class ServiceManager {
   private async tryReuseWithCookieGrace(): Promise<boolean> {
     const delayMs = this.deps.cookieGraceDelayMs ?? COOKIE_REUSE_GRACE_DELAY_MS;
     for (let attempt = 1; attempt <= COOKIE_REUSE_GRACE_ATTEMPTS; attempt++) {
-      if (await this.tryReuseWithCookie()) return true;
-      // Cookie 落空 → 以最后一次启动令牌自动重试（阶梯第二步；宽限场景同样适用）
+      // 多窗口隔离：优先生成独立令牌 peer，再回退共享 Cookie（与主路径顺序一致）
       if (await this.tryReuseWithLastToken()) return true;
+      if (await this.tryReuseWithCookie()) return true;
       if (this.stopRequested) return false; // 宽限等待期间被叫停：不再重试
       if (attempt < COOKIE_REUSE_GRACE_ATTEMPTS && delayMs > 0) {
         await new Promise((r) => setTimeout(r, delayMs));
@@ -1561,8 +1574,9 @@ export class ServiceManager {
   }
 
   /**
-   * 以持久化的 lastLaunchToken 自动重试连接（阶梯第二步：cookie 落空后）。
-   * 命中 → enterReady(false) + ensureProxy()（重新持久化 cookie），返回 true。
+   * 以持久化的 lastLaunchToken 复用运行中的实例（多窗口场景优先于共享 Cookie：
+   * 每次 exchange 生成新登录 peer，避免后开窗口 mux 409）。
+   * 命中 → enterReady(stillOwned, pid) + ensureProxy()，返回 true。
    * 未命中 / 失效 → 加入 lastTokenTried（防循环）；仅 dsh-unauthenticated 时 forgetLastToken()，
    *
    * 防死循环两层：
@@ -1615,7 +1629,9 @@ export class ServiceManager {
     this.authToken = token;
     this.sessionCookie = null;
     await this.ensureProxy();
-    await this.enterReady(false);
+    // 保持与主复用分支一致的 ownership 语义：本窗口子进程仍存活时不得误标 owned=false
+    const stillOwned = this.child !== null;
+    await this.enterReady(stillOwned, stillOwned ? this.child?.pid : undefined);
     return true;
   }
 

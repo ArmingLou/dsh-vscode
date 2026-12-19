@@ -98,6 +98,9 @@ function wsAccept(key: string): string {
 function attachWsEcho(server: http.Server, dsh: FakeDsh): void {
   server.on('upgrade', (req, socket, head) => {
     dsh.requests.push({ url: req.url ?? '', headers: req.headers });
+    // 升级 socket 为 allowHalfOpen：对端 FIN（end）时主动关闭，避免测试收尾挂起
+    socket.on('error', () => undefined);
+    socket.on('end', () => { try { socket.destroy(); } catch { /* ignore */ } });
     // 鉴权：与 dsh 语义一致（会话 Cookie + Host 围栏 + 剥离 Origin）
     if (!sessionValue(req.headers.cookie) || req.headers.host !== `127.0.0.1:${dsh.port}` || req.headers.origin !== undefined) {
       socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 11\r\n\r\nunauthorized');
@@ -436,6 +439,159 @@ test('WebSocket 升级转发：无 Cookie 客户端经代理握手成功并收�
     assert.ok(upgradeReq.headers['cookie']?.includes('dsh-auth-test='), '应注入会话 Cookie');
     assert.equal(upgradeReq.headers['host'], `127.0.0.1:${dsh.port}`, 'Host 应改写为 dsh 地址');
     assert.equal(upgradeReq.headers['origin'], undefined, '应剥离 Origin（否则 WS 升级被围栏拒绝）');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+/**
+ * 最小 WS 冲突服务端：前 conflicts 次升级返回 409（模拟 DSH 单 peer 单 mux 仍有旧连接），
+ * 之后正常 101 + 回显。返回 attempts 计数供断言代理是否真的重试。
+ */
+function attachWsConflictThenEcho(
+  server: http.Server,
+  dsh: FakeDsh,
+  conflicts: number,
+): { attempts: number } {
+  const state = { attempts: 0 };
+  server.on('upgrade', (req, socket) => {
+    dsh.requests.push({ url: req.url ?? '', headers: req.headers });
+    socket.on('error', () => undefined);
+    socket.on('end', () => { try { socket.destroy(); } catch { /* ignore */ } });
+    state.attempts += 1;
+    if (
+      !sessionValue(req.headers.cookie) ||
+      req.headers.host !== `127.0.0.1:${dsh.port}` ||
+      req.headers.origin !== undefined
+    ) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    if (state.attempts <= conflicts) {
+      socket.end('HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const key = String(req.headers['sec-websocket-key'] ?? '');
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\nConnection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${wsAccept(key)}\r\n\r\n`,
+    );
+    echoFrames(socket);
+  });
+  return state;
+}
+
+test('原生 WS 升级 409：短暂冲突后自动退避重试成功（101 正常转发）', async () => {
+  const dsh = await serveFakeDsh();
+  const state = attachWsConflictThenEcho(dsh.server, dsh, 2);
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const wsUrl = `ws://127.0.0.1:${new URL(proxy.url).port}/api/remote.mux`;
+    const ws = new WebSocket(wsUrl);
+    const opened = await new Promise<boolean>((resolve, reject) => {
+      ws.onopen = () => resolve(true);
+      ws.onerror = () => reject(new Error('ws open failed'));
+    });
+    assert.equal(opened, true, '409 重试后应握手成功');
+    assert.equal(state.attempts, 3, '原始 1 次 + 2 次重试 = 3 次升级');
+    const echoed = new Promise<string>((resolve) => {
+      ws.onmessage = (e) => resolve(String(e.data));
+    });
+    ws.send('after-409');
+    assert.equal(await echoed, 'after-409', '成功升级后帧转发正常');
+    ws.close();
+    await new Promise<void>((resolve) => {
+      ws.onclose = () => resolve();
+      setTimeout(resolve, 3000);
+    });
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('原生 WS 升级 409：重试用尽后返回 409（有限次数，不无限重试）', async () => {
+  const dsh = await serveFakeDsh();
+  const state = attachWsConflictThenEcho(dsh.server, dsh, Number.MAX_SAFE_INTEGER);
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const wsUrl = `ws://127.0.0.1:${new URL(proxy.url).port}/api/remote.mux`;
+    const ws = new WebSocket(wsUrl);
+    const failed = await new Promise<boolean>((resolve) => {
+      ws.onopen = () => resolve(false);
+      ws.onerror = () => resolve(true);
+    });
+    assert.equal(failed, true, '持续 409 时客户端应失败');
+    assert.equal(state.attempts, 4, '原始 1 次 + 最多 3 次重试 = 4 次后停止');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+/** 以原始 http.request 发起 WS 升级（可指定 Origin），返回状态码（101 或错误响应码） */
+function rawUpgradeStatus(port: number, origin?: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const key = createHash('sha1').update(String(Math.random())).digest('base64').slice(0, 16);
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      path: '/api/remote.mux',
+      headers: {
+        connection: 'Upgrade',
+        upgrade: 'websocket',
+        'sec-websocket-key': key,
+        'sec-websocket-version': '13',
+        ...(origin === undefined ? {} : { origin }),
+      },
+    });
+    req.on('upgrade', (_res, socket) => {
+      socket.destroy();
+      resolve(101);
+    });
+    req.on('response', (res) => {
+      res.resume();
+      resolve(res.statusCode ?? 0);
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('原生 WS 升级 Origin 门禁：跨站 Origin 返回 403 且不转发上游', async () => {
+  const dsh = await serveFakeDsh();
+  attachWsEcho(dsh.server, dsh);
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const port = Number(new URL(proxy.url).port);
+    const status = await rawUpgradeStatus(port, 'http://evil.example');
+    assert.equal(status, 403, '跨站 Origin 应被拒绝');
+    assert.equal(
+      dsh.requests.filter((r) => r.url === '/api/remote.mux').length,
+      0,
+      '被拒绝的升级不应转发到 DSH',
+    );
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('原生 WS 升级 Origin 门禁：本代理 Origin / 缺省 Origin 放行', async () => {
+  const dsh = await serveFakeDsh();
+  attachWsEcho(dsh.server, dsh);
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const port = Number(new URL(proxy.url).port);
+    assert.equal(await rawUpgradeStatus(port, `http://127.0.0.1:${port}`), 101, '同源 Origin 应放行');
+    assert.equal(await rawUpgradeStatus(port, `http://localhost:${port}`), 101, 'localhost 同端口应放行');
+    assert.equal(await rawUpgradeStatus(port), 101, '缺省 Origin（自连/非浏览器客户端）应放行');
   } finally {
     await proxy.stop();
     await dsh.close();
