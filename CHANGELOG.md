@@ -1,3 +1,12 @@
+## [99.0.8] - 2026-12-19
+
+### 修复
+
+- RSCode（Bun 扩展宿主）下回环端口探测误走 HTTP 代理导致「3080 被占用」误判：`probeService` 与代理令牌交换改用 `node:http` 直连（`directHttpGet`，显式自定义 `keepAlive:false` Agent；Bun 1.4.x 下可绕开代理 env），端口空闲时正确判 `down` 而非 `foreign`，不再触发无谓的端口回退（3081/3082）。
+- 修正 303 令牌交换误判：返回 `Location:/` 但**无** `dsh-auth-*` Cookie 的响应不再被当作 dsh（旧逻辑把空 Cookie 当作 `getSetCookie` 不可用降级），非 dsh 服务不再绕过端口冲突/回退流程。
+- 修正 `dsh.host="[::1]"` 探测恒 `down`：`http.request` 的 hostname 不能带方括号，现统一归一化为 `::1`；代理的 HTTP/WS 转发同样归一化。
+- 直连超时兜底：超时/连接提前关闭时先 settle 再销毁请求（`settled` 守卫），修复 Bun 1.3.x 下 `req.destroy(err)` 只触发 close 导致 Promise 永不返回的挂起；响应体读取上限 1 MiB（超出截断并标记 `bodyTruncated`）；交换超时显式设为 10s 以容忍 dsh 冷启动。
+
 ## [99.0.7] - 2026-12-19
 
 ### 修复

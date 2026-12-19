@@ -1,6 +1,8 @@
 // src/service/detect.ts — 端口探测：判断目标地址上是否运行着 DSH web 服务
 // 纯模块：不依赖 vscode，可用 node:test 直接单测。
 
+import { directHttpGet } from './http-direct';
+
 /**
  * 探测结果：
  * - 'dsh'                 已确认是 DSH（令牌交换 303 / 首页标记 / Cookie 会话命中）
@@ -79,8 +81,6 @@ export async function probeService(
   cookie?: string,
   log?: (line: string) => void,
 ): Promise<ProbeResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     // 空串/纯空白令牌 = 未提供（dsh.externalToken 默认值为 ''，归一化前也会流入）：
     // 一律归一化为 undefined 后再参与后续所有判据，否则：
@@ -94,20 +94,19 @@ export async function probeService(
       : `http://${host}:${port}/`;
     const headers: Record<string, string> = {};
     if (!authToken && cookie !== undefined) headers['cookie'] = cookie;
-    const res = await fetch(target, {
-      signal: controller.signal,
-      redirect: 'manual',
-      headers,
-    });
+    // 显式直连：RSCode 的 Bun 全局 fetch 会走代理环境变量，回环空闲端口会被代理回 502
+    // 从而误判 foreign；directHttpGet 用 node:http.request + keepAlive:false，不读代理 env。
+    const res = await directHttpGet(target, { headers, timeoutMs });
     if (res.status === 303 && authToken) {
-      const location = res.headers.get('location');
-      const cookies =
-        typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : null;
-      // getSetCookie 缺失（极旧 fetch 实现）时退化为仅校验 Location，不影响判定
-      const cookieOk = cookies === null || cookies.some((c) => c.startsWith(DSH_TOKEN_EXCHANGE.cookiePrefix));
+      const location = res.location;
+      // 必须同时满足「Location 指向根路径」与「下发 dsh-auth-* 会话 Cookie」。
+      // 不能用「setCookies 为空」当作 getSetCookie 不可用的降级信号：Node/Bun 的 http 客户端
+      // 始终暴露 set-cookie 头，无 Cookie 时就是空数组。否则任何对 /?token=... 返回
+      // 303 Location:/ 的非 dsh 服务都会被误判为 dsh（端口冲突/回退/提示流程被绕过）。
+      const cookieOk = res.setCookies.some((c) => c.startsWith(DSH_TOKEN_EXCHANGE.cookiePrefix));
       if (isRootLocation(location, target) && cookieOk) return 'dsh';
     }
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       // 401 一律读响应体判定（修正：此前「带令牌的 401」直接判 foreign，不读响应体）。
       // 为什么必须改：dsh 的 launch token 每个进程随机生成且不落盘，dsh.externalToken 里
       // 填过的令牌一旦 dsh 重启就必然过期；旧逻辑把「令牌过期的 dsh」误判成「非 dsh 程序占用」，
@@ -116,7 +115,7 @@ export async function probeService(
       // 现在：响应体含 dsh 认证提示即判 dsh-unauthenticated（语义=「是 dsh，但当前凭证不可用」），
       // 由上层走 Cookie 复用或「输入令牌 / 换端口 / 重试」提示。
       if (res.status === 401) {
-        const body = await res.text();
+        const body = res.body;
         if (body.includes(DSH_AUTH_REQUIRED_MARKER)) {
           log?.(
             `[probe] ${host}:${port} → dsh-unauthenticated（HTTP 401${authToken ? '，携带的令牌无效或已过期' : ''}，响应体片段：${snippet(body)}）`,
@@ -134,25 +133,18 @@ export async function probeService(
       }
       // 其余非 OK 响应：仅诊断模式读响应体记录片段（无日志时保持原行为不读 body，不改变分类边界）
       if (log) {
-        try {
-          const body = await res.text();
-          log(`[probe] ${host}:${port} → foreign（HTTP ${res.status}，响应体片段：${snippet(body)}）`);
-        } catch {
-          log(`[probe] ${host}:${port} → foreign（HTTP ${res.status}，响应体读取失败）`);
-        }
+        log(`[probe] ${host}:${port} → foreign（HTTP ${res.status}，响应体片段：${snippet(res.body)}）`);
       }
       return 'foreign';
     }
-    const body = await res.text();
+    const body = res.body;
     if (body.includes(DSH_MARKER)) return 'dsh';
     log?.(`[probe] ${host}:${port} → foreign（HTTP ${res.status}，响应体无 __DSH_BOOT__ 标记，片段：${snippet(body)}）`);
     return 'foreign';
   } catch (err) {
-    // 网络错误 / 超时中断：一律视为未运行（诊断日志记录具体错误，定位 fetch 缺失/代理劫持等环境差异）
+    // 网络错误 / 超时中断：一律视为未运行（诊断日志记录具体错误，定位代理劫持等环境差异）
     log?.(`[probe] ${host}:${port} → down（${err instanceof Error ? err.message : String(err)}）`);
     return 'down';
-  } finally {
-    clearTimeout(timer);
   }
 }
 

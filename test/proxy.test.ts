@@ -159,6 +159,51 @@ test('启动后：无 Cookie 客户端经代理可访问首页（200 + DSH 标�
   }
 });
 
+test('IPv6 [::1] 目标：令牌交换与转发成功（::1 不可用时跳过）', async (t) => {
+  // 回归：target.host 为 '[::1]' 时，令牌交换（directHttpGet）与转发（http.request）
+  // 的 hostname 都不能带方括号，否则 ENOTFOUND → start() 抛错 / 转发 502。
+  let sessionIssued = false;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://dsh.invalid');
+    if (url.searchParams.get('token') === 'TOKEN123') {
+      sessionIssued = true;
+      res.writeHead(303, { location: '/', 'set-cookie': 'dsh-auth-ipv6=S1; Path=/' });
+      res.end();
+      return;
+    }
+    if (sessionIssued && String(req.headers.cookie ?? '').includes('dsh-auth-ipv6=S1')) {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(DSH_HTML);
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'text/plain' });
+    res.end('dsh web authentication required');
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '::1', () => resolve());
+    });
+  } catch {
+    t.skip('当前环境不支持 IPv6 ::1');
+    return;
+  }
+  const port = (server.address() as AddressInfo).port;
+  const proxy = new DshProxy({ target: { host: '[::1]', port }, token: 'TOKEN123' });
+  try {
+    await proxy.start();
+    const res = await fetch(proxy.url);
+    assert.equal(res.status, 200);
+    assert.ok((await res.text()).includes('__DSH_BOOT__'));
+  } finally {
+    await proxy.stop();
+    await new Promise<void>((r) => {
+      server.closeAllConnections?.();
+      server.close(() => r());
+    });
+  }
+});
+
 test('转发：注入会话 Cookie、Host 改写为 dsh、剥离 Origin/sec-fetch-site', async () => {
   const dsh = await serveFakeDsh();
   const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });

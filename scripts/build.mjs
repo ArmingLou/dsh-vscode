@@ -38,6 +38,8 @@ const uninstall = {
 const testEntries = readdirSync('test', { recursive: true })
   .filter((f) => f.endsWith('.test.ts'))
   .map((f) => join('test', f));
+// 子进程测试入口（非 *.test.ts，需显式纳入构建，供 child_process.spawn 调用）
+testEntries.push(join('test', 'support', 'direct-get-cli.ts'));
 const tests = {
   entryPoints: testEntries,
   outdir: 'out/test',

@@ -53,7 +53,7 @@ test('端口无监听 → down', async () => {
 });
 
 test('响应超时 → down', async () => {
-  // 只接受连接、永不响应，验证 AbortController 超时生效
+  // 只接受连接、永不响应，验证 directHttpGet 的超时兜底生效
   const srv = net.createServer(() => {
     /* 挂起连接，不发任何数据 */
   });
@@ -63,6 +63,38 @@ test('响应超时 → down', async () => {
     assert.equal(await probeService('127.0.0.1', port, 200), 'down');
   } finally {
     srv.close();
+  }
+});
+
+test('IPv6 [::1]：探测与令牌交换成功（::1 不可用时跳过）', async (t) => {
+  // 回归：WHATWG URL 对 IPv6 字面量返回 "[::1]"，旧实现直接把带方括号的 hostname
+  // 传给 http.request，导致 getaddrinfo ENOTFOUND，[::1] 配置探测恒 down。
+  const server = http.createServer((req, res) => {
+    if (req.url?.startsWith('/?token=')) {
+      res.writeHead(303, {
+        'location': './',
+        'set-cookie': 'dsh-auth-HASH=yyy; Path=/; HttpOnly',
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('dsh web authentication required\n');
+  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '::1', () => resolve());
+    });
+  } catch {
+    t.skip('当前环境不支持 IPv6 ::1');
+    return;
+  }
+  const port = (server.address() as AddressInfo).port;
+  try {
+    assert.equal(await probeService('[::1]', port, 1000, 'TOKEN123'), 'dsh');
+  } finally {
+    server.close();
   }
 });
 
@@ -104,6 +136,32 @@ test('带令牌探测：303 Location:./（dsh ≥0.1.6 目录相对根）→ dsh
   });
   try {
     assert.equal(await probeService('127.0.0.1', port, 1000, 'TOKEN123'), 'dsh');
+  } finally {
+    server.close();
+  }
+});
+
+test('带令牌探测：303 Location:/ 但无 Set-Cookie → foreign（不能把空 Cookie 当作 dsh）', async () => {
+  // 回归：旧实现把 setCookies.length === 0 当作 getSetCookie 不可用的降级分支，
+  // 导致任何对 /?token=... 返回 303 到根路径的非 dsh 服务被误判为 dsh。
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(303, { location: '/' });
+    res.end();
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000, 'TOKEN123'), 'foreign');
+  } finally {
+    server.close();
+  }
+});
+
+test('带令牌探测：303 Location:/ + 非 dsh Cookie → foreign', async () => {
+  const { server, port } = await serve((_req, res) => {
+    res.writeHead(303, { location: '/', 'set-cookie': 'session=abc; Path=/' });
+    res.end();
+  });
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000, 'TOKEN123'), 'foreign');
   } finally {
     server.close();
   }
@@ -311,7 +369,7 @@ test('诊断日志（log 注入）：foreign/dsh-unauthenticated 记录状态码
   assert.ok(logs.every((l) => l.startsWith('[probe] ')), '诊断日志统一 [probe] 前缀');
 });
 
-test('诊断日志（log 缺省）：行为与原版一致（不读非 401 响应体、不产生日志）', async () => {
+test('诊断日志（log 缺省）：非 401 的非 OK 响应判 foreign 且不产生日志', async () => {
   const { server, port } = await serve((_req, res) => {
     res.writeHead(500, { 'content-type': 'text/plain' });
     res.end('boom');
@@ -349,3 +407,54 @@ test('findFreePort：候选超出 65535 提前停止并返回 null', async () =>
   assert.equal(await findFreePort('127.0.0.1', 65535, 10, probe), null);
   assert.equal(calls, 0); // 65536 超出合法范围，一次都不探测
 });
+
+test('回归：全局 fetch 被代理劫持（回 502）+ 代理 env → 空闲端口仍 down，真实 dsh 仍可识别', async () => {
+  // 根因：RSCode 扩展宿主是 Bun，全局 fetch 会读取 HTTP_PROXY/ALL_PROXY 等环境变量；
+  // 回环地址缺少 NO_PROXY 时，代理会代替直连返回 502，于是「端口空闲」被判成 foreign，
+  // 触发端口回退（3081/3082）。修复后探测走 node:http 直连，不再触碰全局 fetch。
+  const port = await freePortForDetect();
+  const { server, port: livePort } = await serve((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(DSH_HTML);
+  });
+  const originalFetch = globalThis.fetch;
+  const proxyEnvKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'] as const;
+  const bypassEnvKeys = ['NO_PROXY', 'no_proxy'] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  // 模拟被代理劫持的 fetch：任何 URL 都返回代理的 502（不设置 NO_PROXY）
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    return new Response('proxy: bad gateway', { status: 502 });
+  }) as typeof fetch;
+  for (const key of [...proxyEnvKeys, ...bypassEnvKeys]) {
+    savedEnv.set(key, process.env[key]);
+  }
+  for (const key of proxyEnvKeys) {
+    process.env[key] = 'http://127.0.0.1:7897';
+  }
+  delete process.env.NO_PROXY;
+  delete process.env.no_proxy;
+  try {
+    assert.equal(await probeService('127.0.0.1', port, 1000), 'down', '空闲端口必须判 down 而不是 foreign');
+    assert.equal(await probeService('127.0.0.1', livePort, 1000), 'dsh', '真实本地 dsh 必须可识别');
+    assert.equal(fetchCalls, 0, '探测不应调用全局 fetch（会被代理 env 劫持）');
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const key of [...proxyEnvKeys, ...bypassEnvKeys]) {
+      const value = savedEnv.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    server.close();
+  }
+});
+
+/** 占一个端口后立即释放（detect 测试专用，避免与 http-direct.test 互相依赖） */
+async function freePortForDetect(): Promise<number> {
+  const srv = net.createServer();
+  await new Promise<void>((res) => srv.listen(0, '127.0.0.1', res));
+  const port = (srv.address() as AddressInfo).port;
+  await new Promise<void>((res) => srv.close(() => res()));
+  return port;
+}

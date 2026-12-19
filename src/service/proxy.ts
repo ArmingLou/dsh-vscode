@@ -17,6 +17,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WsTunnel, WsDialError, type WsDialResult } from './ws-tunnel';
+import { directHttpGet, normalizeRequestHostname } from './http-direct';
 import { WS_SHIM_JS } from './ws-shim';
 
 /** 转发目标（dsh 服务地址） */
@@ -231,11 +232,12 @@ export class DshProxy {
     const { host, port } = this.opts.target;
     const url = `http://${host}:${port}/?token=${encodeURIComponent(this.opts.token)}`;
     try {
-      const res = await fetch(url, { redirect: 'manual' });
+      // 直连而非全局 fetch：RSCode(Bun) 的 fetch 受代理 env 影响，回环请求会被代理劫持。
+      // 显式给 10s 超时：令牌交换发生在 dsh 冷启动/重启后，旧 fetch 实现无超时，
+      // 沿用 directHttpGet 的 3s 默认值会让慢启动被误判为交换失败（进而降级/回退）。
+      const res = await directHttpGet(url, { timeoutMs: 10000 });
       if (res.status !== 303) return false;
-      const setCookies =
-        typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-      const session = setCookies.find((c) => c.startsWith(DSH_COOKIE_PREFIX));
+      const session = res.setCookies.find((c) => c.startsWith(DSH_COOKIE_PREFIX));
       if (session === undefined) return false;
       this.cookie = session.split(';')[0]; // name=value（去掉 Max-Age/Path 等属性）
       return true;
@@ -257,7 +259,7 @@ export class DshProxy {
       return;
     }
     const makeOptions = (): RequestOptions => ({
-      host: this.opts.target.host,
+      host: normalizeRequestHostname(this.opts.target.host),
       port: this.opts.target.port,
       path: req.url,
       method: req.method,
@@ -302,7 +304,7 @@ export class DshProxy {
       return;
     }
     const makeOptions = (): RequestOptions => ({
-      host: this.opts.target.host,
+      host: normalizeRequestHostname(this.opts.target.host),
       port: this.opts.target.port,
       path: req.url,
       method: 'GET',

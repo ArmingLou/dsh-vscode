@@ -2,7 +2,7 @@
   "name": "dsh-vscode-panel",
   "displayName": "DSH",
   "description": "在 VS Code 侧边栏中使用 DeepSeek Harness（DSH）网页界面",
-  "version": "99.0.7",
+  "version": "99.0.8",
   "publisher": "Fengze233",
   "icon": "assets/icon.png",
   "license": "MIT",
@@ -286,7 +286,8 @@
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/build.mjs --test && node --test \"out/test/**/*.test.js\"",
-    "package": "npm run compile && vsce package -o dsh-vscode.vsix"
+    "package": "npm run compile && vsce package -o dsh-vscode.vsix",
+    "test:bun": "node scripts/build.mjs --test && BUN_BIN=\"${BUN_BIN:-/Applications/RSCode.app/Contents/MacOS/bun}\" && \"$BUN_BIN\" test \"out/test/detect.test.js\" \"out/test/http-direct.test.js\""
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
