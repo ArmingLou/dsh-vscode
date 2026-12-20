@@ -1,3 +1,43 @@
+## [99.0.15] - 2026-12-20
+
+### 修复（悬停 tips 偶发首帧闪烁，99.0.14 的后续）
+
+- **现象**：点击触发的浮层已不闪，但鼠标悬停触发的 tips（HoverCard 等）偶发仍会先出现在错误位置再跳到位。
+- **原因**：
+  1. 悬停浮层的锚点可能是一个包裹层，其矩形在某个轴上为 0（宽度为 0、高度仍来自行盒，如 0×18）；99.0.14 只在宽高**同时**为 0 时才退回更可靠的锚点，单轴为 0 时会把浮层夹到视口 12px 边距（表现为左上角闪一下）。
+  2. 悬停卡片的锚点解析依赖「最近 pointerover 目标」，该变量可能被无关的指针事件覆盖；指针停在同一元素内时也不会再触发 pointerover，缺少稳定的反查手段。
+  3. 已挂载元素通过 display/class/style 切换显示时，属性变更走 16ms 合并，首次可见的一帧可能尚未定位。
+- **修复**：
+  - 新增 `isUsableAnchorRect`：锚点宽、高都必须 > 0；单轴为 0 时依次退回「指针下的元素（`elementFromPoint`）→ 最近悬停目标」的可使用矩形。
+  - 记录最近指针坐标（pointerover/pointermove），锚点解析优先用指针位置反查并沿祖先链找 `anchor-name` expando，避免依赖可能过期的 pointerover 目标；HoverCard 兜底也可直接使用指针下的触发行。
+  - MutationObserver 的属性变更若命中回退候选元素（display/class/style 切换显示），同步定位，不再等 16ms 合并。
+  - 保留 99.0.14 的新增元素同步定位与首帧 `visibility:hidden` 保护、锚点暂缺重试上限；Chromium 下仍不安装。
+- **测试**：新增 `isUsableAnchorRect` 单测（含 0×18 的单轴塌陷）；WKWebView 注入实测悬停场景（500ms 驻留 + 流式文本噪声）：首帧即 `top=300/left=384`（行右侧、顶对齐），不再出现 12/12 的错误位置帧；点击/aria-controls/锚点暂缺三组既有场景回归通过。
+- 桥接版本同步 bump 至 99.0.15（`package.json`、`package-lock.json`、`bridge-client/package.json`、`client.js` 的 `BRIDGE_VERSION`）。
+
+## [99.0.14] - 2026-12-20
+
+### 修复（WebKit 锚点回退的首帧闪烁，99.0.13 的后续）
+
+- **现象**：rscode（WebKit）中浮层位置虽然修正，但打开时会先在其他位置（左上角/初始位置）闪一下，再跳到正确位置。
+- **原因**：回退定位依赖 `MutationObserver`，而 99.0.13 在「距上次重算 <32ms」时把整批变更交给 `setTimeout(16ms)` 合并处理；对话流式输出/动画会持续刷新这个时间窗，导致新浮层第一次绘制时尚未定位，先按失效的 CSS 闪一帧。另外锚点暂时解析失败时浮层也没有隐藏保护。
+- **修复**：
+  - **新增元素同步定位**：`MutationObserver` 回调里只要本批次新增了元素（浮层刚挂载），立即（微任务，先于绘制）增量定位，不再经过 16ms 节流；纯文本新增（流式输出）与属性变化仍按原策略合并。
+  - **首帧隐藏保护**：新浮层首次定位前先 `visibility:hidden`（MutationObserver 微任务内同时完成定位与恢复，正常路径无可见隐藏过程）；锚点暂不可解析时保持隐藏并按 16ms 重试，最多 20 次后兜底恢复可见，绝不永久藏住界面。
+  - 保持 Chromium 零影响（特性检测不通过时不安装），滚动/resize/动态内容重算逻辑不变。
+- **测试**：新增 `planAnchorFallbackFlush` 单测（新增元素必须同步、纯文本/属性变化的异步策略、混合批次与异常输入）；在系统 WKWebView 注入实测：模拟“刚发生高频变更”后打开菜单，第一帧（`requestAnimationFrame`）位置已正确（top=52，等于触发按钮 bottom+4）；锚点暂缺时首帧为 hidden，锚点出现后自动定位并恢复可见。
+- 桥接版本同步 bump 至 99.0.14（`package.json`、`package-lock.json`、`bridge-client/package.json`、`client.js` 的 `BRIDGE_VERSION`）。
+
+## [99.0.13] - 2026-12-20
+
+### 修复（WebKit 内核下 DSH Web 弹出浮层漂移到左上角）
+
+- **现象**：在 rscode（系统 WebKit，不支持 CSS Anchor Positioning）中，DSH Web 前端的弹出浮层——左下角「更多/设置」菜单、对话框模型切换弹框、工作区条目悬浮 tips 等——会漂移到 webview 左上角。
+- **原因**：浮层使用 `position: fixed` + `anchor()`/`position-anchor` 定位；WebKit 不支持锚点定位，含 `anchor()` 的整条定位声明被丢弃，浮层退回残余 inset/static 位置。
+- **修复**：采用**特性检测 + bridge-client 层 JS 坐标回退**。仅在引擎不支持锚点定位时安装 `installAnchorPositioningFallback()`；锚点按「内联 position-anchor → anchor-name expando → aria-controls → 最近点击控件」顺序发现，计算上下/左右翻转、end 对齐、视口夹紧与间隙，并在滚动/尺寸变化/MutationObserver 时重算。Chromium/VS Code 内嵌环境原生支持锚点定位，回退不安装，**行为零变化**。
+- **测试**：新增定位纯函数单测（上下/左右翻转、end 对齐、夹紧、特性检测）与内联产物断言，防止回退实现丢失。
+- 桥接版本随扩展版本同步 bump 至 99.0.13（`bridge-client/package.json` 与 `client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.12] - 2026-12-19
 
 ### 修复（多窗口在线计数未按 DSH 服务 authority 隔离）

@@ -37,6 +37,13 @@ import {
   pickWorkspaceMenuItem,
   buildWorkspaceSwitchResultMessage,
   shouldCollapseSidebarButton,
+  needsAnchorPositioningFallback,
+  normalizeAnchorSide,
+  resolveAnchoredPlacement,
+  ANCHOR_FALLBACK_MARGIN,
+  ANCHOR_FALLBACK_GAP,
+  planAnchorFallbackFlush,
+  isUsableAnchorRect,
 } from '../../bridge-client/lib/core.js';
 
 test('isAllowedExternalUrl 仅放行 http/https', () => {
@@ -717,4 +724,133 @@ test('shouldCollapseSidebarButton：语义不明或缺参一律不点（保守�
   assert.equal(shouldCollapseSidebarButton({}), false);
   assert.equal(shouldCollapseSidebarButton(null), false);
   assert.equal(shouldCollapseSidebarButton(undefined), false);
+});
+
+// —— CSS 锚点定位回退（WebKit 兼容）——
+
+test('needsAnchorPositioningFallback：缺任一特性即回退', () => {
+  const supportAll = (decl: string): boolean => decl === 'position-anchor: --dsh-probe' || decl === 'top: anchor(bottom)';
+  assert.equal(needsAnchorPositioningFallback(supportAll), false);
+  // WebKit 实测两项均 false
+  assert.equal(needsAnchorPositioningFallback(() => false), true);
+  // 半支持（只认 position-anchor）同样不安全：anchor() 缺失会让声明整条失效
+  assert.equal(needsAnchorPositioningFallback((d: string): boolean => d.indexOf('position-anchor') === 0), true);
+  // 无 CSS.supports（老引擎/异常）保守回退
+  assert.equal(needsAnchorPositioningFallback(null), true);
+  assert.equal(needsAnchorPositioningFallback((): boolean => { throw new Error('boom'); }), true);
+});
+
+test('normalizeAnchorSide：仅认 top/right/left，其余按 bottom', () => {
+  assert.equal(normalizeAnchorSide('top'), 'top');
+  assert.equal(normalizeAnchorSide('RIGHT'), 'right');
+  assert.equal(normalizeAnchorSide(' left '), 'left');
+  assert.equal(normalizeAnchorSide('bottom'), 'bottom');
+  assert.equal(normalizeAnchorSide(''), 'bottom');
+  assert.equal(normalizeAnchorSide(null), 'bottom');
+});
+
+test('resolveAnchoredPlacement：下方贴靠 + 起点对齐 + 4px 间隙', () => {
+  const placement = resolveAnchoredPlacement({
+    anchor: { left: 100, top: 100, right: 200, bottom: 130, width: 100, height: 30 },
+    popup: { width: 160, height: 120 },
+    viewport: { width: 800, height: 600 },
+    side: 'bottom',
+  });
+  assert.deepEqual(placement, { top: 130 + ANCHOR_FALLBACK_GAP, left: 100, side: 'bottom' });
+});
+
+test('resolveAnchoredPlacement：底部放不下时翻转到上方（账号设置菜单场景）', () => {
+  const placement = resolveAnchoredPlacement({
+    anchor: { left: 16, top: 520, right: 48, bottom: 552, width: 32, height: 32 },
+    popup: { width: 200, height: 180 },
+    viewport: { width: 800, height: 600 },
+    side: 'bottom',
+  });
+  assert.equal(placement.side, 'top');
+  assert.equal(placement.top, 520 - ANCHOR_FALLBACK_GAP - 180);
+  assert.equal(placement.left, 16);
+});
+
+test('resolveAnchoredPlacement：side=top 优先上方，空间不足翻到下方', () => {
+  const above = resolveAnchoredPlacement({
+    anchor: { left: 400, top: 300, right: 448, bottom: 332, width: 48, height: 32 },
+    popup: { width: 200, height: 180 },
+    viewport: { width: 800, height: 600 },
+    side: 'top',
+    align: 'end',
+  });
+  assert.equal(above.side, 'top');
+  assert.equal(above.top, 300 - ANCHOR_FALLBACK_GAP - 180);
+  assert.equal(above.left, 448 - 200); // end → 右对齐锚点右边
+  const flipped = resolveAnchoredPlacement({
+    anchor: { left: 16, top: 8, right: 48, bottom: 40, width: 32, height: 32 },
+    popup: { width: 200, height: 180 },
+    viewport: { width: 800, height: 600 },
+    side: 'top',
+  });
+  assert.equal(flipped.side, 'bottom');
+  assert.equal(flipped.top, 40 + ANCHOR_FALLBACK_GAP);
+});
+
+test('resolveAnchoredPlacement：side=right 右侧放不下时翻到左侧', () => {
+  const right = resolveAnchoredPlacement({
+    anchor: { left: 100, top: 100, right: 140, bottom: 130, width: 40, height: 30 },
+    popup: { width: 120, height: 80 },
+    viewport: { width: 800, height: 600 },
+    side: 'right',
+  });
+  assert.deepEqual(right, { top: 100, left: 140 + ANCHOR_FALLBACK_GAP, side: 'right' });
+  const flipped = resolveAnchoredPlacement({
+    anchor: { left: 700, top: 100, right: 740, bottom: 130, width: 40, height: 30 },
+    popup: { width: 200, height: 80 },
+    viewport: { width: 800, height: 600 },
+    side: 'right',
+  });
+  assert.equal(flipped.side, 'left');
+  assert.equal(flipped.left, 700 - ANCHOR_FALLBACK_GAP - 200);
+});
+
+test('resolveAnchoredPlacement：落点夹紧在视口安全边距内', () => {
+  const placement = resolveAnchoredPlacement({
+    anchor: { left: 760, top: 100, right: 790, bottom: 130, width: 30, height: 30 },
+    popup: { width: 200, height: 80 },
+    viewport: { width: 800, height: 600 },
+    side: 'bottom',
+  });
+  assert.equal(placement.left, 800 - ANCHOR_FALLBACK_MARGIN - 200);
+  // 浮层比视口还宽时贴住起始边距，不出现负坐标
+  const wide = resolveAnchoredPlacement({
+    anchor: { left: 0, top: 100, right: 10, bottom: 130, width: 10, height: 30 },
+    popup: { width: 1200, height: 80 },
+    viewport: { width: 800, height: 600 },
+  });
+  assert.equal(wide.left, ANCHOR_FALLBACK_MARGIN);
+});
+
+test('planAnchorFallbackFlush：新增元素必须同步定位（首帧防闪）', () => {
+  // 浮层刚挂载：childList + 1 个元素 → 同步处理，且无需额外全量重算
+  assert.deepEqual(planAnchorFallbackFlush([{ type: 'childList', addedElementCount: 1 }]), { sync: true, full: false });
+  // 只有文本节点（对话流式输出）→ 不同步、不全量，避免每 token 全量扫描
+  assert.deepEqual(planAnchorFallbackFlush([{ type: 'childList', addedElementCount: 0 }]), { sync: false, full: false });
+  // 纯属性变化（display/class/aria-expanded）→ 16ms 合并后全量重算
+  assert.deepEqual(planAnchorFallbackFlush([{ type: 'attributes' }]), { sync: false, full: true });
+  // 混合批次：既要同步处理新增元素，也要稍后全量重算
+  assert.deepEqual(
+    planAnchorFallbackFlush([{ type: 'childList', addedElementCount: 2 }, { type: 'attributes' }, { type: 'childList', addedElementCount: 0 }]),
+    { sync: true, full: true },
+  );
+  // 空批次/异常输入静默退化
+  assert.deepEqual(planAnchorFallbackFlush([]), { sync: false, full: false });
+  assert.deepEqual(planAnchorFallbackFlush(null as unknown as []), { sync: false, full: false });
+  assert.deepEqual(planAnchorFallbackFlush([null as unknown as { type: string }]), { sync: false, full: false });
+});
+
+test('isUsableAnchorRect：单轴为 0 的锚点矩形不可用（悬停卡片闪烁根因）', () => {
+  assert.equal(isUsableAnchorRect({ width: 180, height: 28 }), true);
+  assert.equal(isUsableAnchorRect({ width: 0, height: 18 }), false); // 包裹层宽度塌陷：会夹到边距
+  assert.equal(isUsableAnchorRect({ width: 180, height: 0 }), false);
+  assert.equal(isUsableAnchorRect({ width: 0, height: 0 }), false);
+  assert.equal(isUsableAnchorRect(null), false);
+  assert.equal(isUsableAnchorRect(undefined), false);
+  assert.equal(isUsableAnchorRect({ width: Number.NaN, height: 10 }), false);
 });

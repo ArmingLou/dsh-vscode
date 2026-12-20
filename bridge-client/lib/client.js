@@ -408,7 +408,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "99.0.12";
+    const BRIDGE_VERSION = "99.0.15";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -1583,11 +1583,424 @@ window.__ModuleLoader__.load({
       });
     }
 
+    // —— CSS 锚点定位回退（WebKit 兼容）——
+    // 背景：DSH 网页用 CSS Anchor Positioning（anchor-name / position-anchor /
+    // anchor() / position-try-fallbacks）把 portal 菜单、气泡、选择器贴到触发按钮旁。
+    // Chromium 支持这些特性；RSCode 等基于 WebKit 的 VS Code 兼容编辑器不支持，
+    // 含 anchor() 的 top/left/inset 声明会被整条丢弃 → position:fixed 元素退回
+    // static 位置，浮层出现在 webview 角落（常见左上/右下）。这里在不支持时用
+    // getBoundingClientRect 计算坐标并写入 !important 内联样式；支持时直接不安装，
+    // VS Code（Chromium）行为零变化。
+    let anchorFallbackLastTrigger = null;
+    let anchorFallbackLastHovered = null;
+    // 最近一次指针位置：悬停触发的卡片可能在锚点 expando 尚未就绪/失去 hover 目标时打开，
+    // 用 elementFromPoint 以指针位置反查锚点，比“最近 pointerover 目标”更稳。
+    let anchorFallbackPointer = { x: null, y: null };
+    let anchorFallbackScheduled = false;
+    let anchorFallbackLastSync = 0;
+    let anchorFallbackResizeObserver = null;
+    const anchorFallbackObserved = typeof WeakSet === "function" ? new WeakSet() : null;
+    // 首帧防闪：新浮层在完成第一次定位前先 visibility:hidden（MutationObserver 微任务
+    // 早于绘制，隐藏与显示可能同一次任务内完成，正常路径用户看不到任何隐藏过程）。
+    const anchorFallbackGuard = typeof WeakMap === "function" ? new WeakMap() : null;
+    const anchorFallbackSeen = typeof WeakSet === "function" ? new WeakSet() : null;
+
+    // 读元素的锚点相关内联样式：先读标准 CSS 属性；WebKit 不识别这两个属性时，
+    // React 的 style={{ positionAnchor, anchorName }} 会退化成 CSSStyleDeclaration
+    // 上的同名 expando（实测可读），因此必须再读 camelCase 一份。
+    function readAnchorStyleValue(el, dashed, camel) {
+      try {
+        const direct = el.style.getPropertyValue(dashed);
+        if (direct) return String(direct).trim();
+        const expando = el.style[camel];
+        return typeof expando === "string" ? expando.trim() : "";
+      } catch {
+        return "";
+      }
+    }
+
+    function findElementByAnchorName(name, hint) {
+      if (!name) return null;
+      // 先用「最近悬停/点击目标的祖先链」定位：React 的 style={{anchorName}} 在 WebKit
+      // 只会变成 CSSStyleDeclaration expando，不会写进 style 属性，[style] 选择器抓不到。
+      for (let el = hint; el != null; el = el.parentElement) {
+        if (readAnchorStyleValue(el, "anchor-name", "anchorName") === name) return el;
+      }
+      const candidates = document.querySelectorAll("[style]");
+      for (const el of candidates) {
+        if (readAnchorStyleValue(el, "anchor-name", "anchorName") === name) return el;
+      }
+      return null;
+    }
+
+    function findElementByAriaControls(id) {
+      if (!id) return null;
+      const candidates = document.querySelectorAll("[aria-controls]");
+      for (const el of candidates) {
+        if (el.getAttribute("aria-controls") === id) return el;
+      }
+      return null;
+    }
+
+    // 记录最近一次被按下的触发控件：Menu 的 portal 浮层与触发按钮没有 DOM 父子关系，
+    // 且 Menu 用 style.setProperty("anchor-name", …) 写锚点名（WebKit 会忽略该属性），
+    // 只能靠「刚被点击、当前 aria-expanded/aria-haspopup 的控件」找回锚点。
+    // 悬浮预览卡没有点击事件，只能靠最近一次悬停目标找回锚点（再沿祖先链找 anchorName）。
+    function rememberAnchorFallbackHover(event) {
+      const target = event && event.target;
+      if (target && target.nodeType === 1) anchorFallbackLastHovered = target;
+      const x = event && event.clientX;
+      const y = event && event.clientY;
+      if (typeof x === "number" && typeof y === "number" && isFinite(x) && isFinite(y)) {
+        anchorFallbackPointer = { x: x, y: y };
+      }
+    }
+
+    // 指针当前指向的元素（排除浮层自身，避免卡在指针下方时把卡片当锚点）。
+    function hoverPointTarget(popup) {
+      const x = anchorFallbackPointer.x;
+      const y = anchorFallbackPointer.y;
+      if (x === null || y === null || typeof document.elementFromPoint !== "function") return null;
+      let el = null;
+      try { el = document.elementFromPoint(x, y); } catch { return null; }
+      if (!el) return null;
+      if (popup && (el === popup || (typeof popup.contains === "function" && popup.contains(el)))) return null;
+      return el;
+    }
+
+    function rememberAnchorFallbackTrigger(event) {
+      try {
+        const target = event && event.target;
+        if (!target || typeof target.closest !== "function") return;
+        const trigger = target.closest("[aria-haspopup], [aria-expanded], button");
+        if (trigger) anchorFallbackLastTrigger = trigger;
+      } catch { /* 忽略 */ }
+    }
+
+    // 收集需要回退定位的浮层：
+    //  ① 内联 position-anchor 的元素（Menu 卡片、PickerPopover、HoverCard、星期/时钟选择器等）；
+    //  ② 通过 aria-controls ↔ aria-expanded 关联、且已 position:fixed 的弹出层
+    //    （ModelSelect 把 position-anchor 写在 CSS 里，运行时读不到内联值）。
+    function collectAnchorFallbackTargets() {
+      const targets = [];
+      if (!document.body) return targets;
+      const styled = document.body.querySelectorAll("[style]");
+      for (const el of styled) {
+        if (readAnchorStyleValue(el, "position-anchor", "positionAnchor")) targets.push(el);
+      }
+      const controllers = document.querySelectorAll('[aria-controls][aria-expanded="true"]');
+      for (const controller of controllers) {
+        const id = controller.getAttribute("aria-controls");
+        if (!id) continue;
+        const popup = document.getElementById(id);
+        if (!popup || targets.indexOf(popup) !== -1) continue;
+        let position = "";
+        try { position = window.getComputedStyle(popup).position; } catch { /* 忽略 */ }
+        if (position === "fixed") targets.push(popup);
+      }
+      return targets;
+    }
+
+    // 解析浮层对应的锚点元素，按可靠性依次回退。
+    function resolveAnchorFallbackTarget(el) {
+      const pointTarget = hoverPointTarget(el);
+      const ident = readAnchorStyleValue(el, "position-anchor", "positionAnchor");
+      if (ident && ident.indexOf("var(") !== 0) {
+        // 优先用指针位置反查（悬停卡片打开时指针仍在触发行内），再退到最近事件目标。
+        const hints = [pointTarget, anchorFallbackLastHovered, anchorFallbackLastTrigger];
+        for (const hint of hints) {
+          const byName = findElementByAnchorName(ident, hint);
+          if (byName) return byName;
+        }
+      }
+      const byControls = findElementByAriaControls(el.id);
+      if (byControls) return byControls;
+      const hoverCard = isHoverCardPopup(el);
+      if (hoverCard) {
+        // 悬停卡片对锚点精度要求不高：指针下的元素本身就是触发行（或其子元素）。
+        if (pointTarget && pointTarget.isConnected) return pointTarget;
+        if (anchorFallbackLastHovered && anchorFallbackLastHovered.isConnected) return anchorFallbackLastHovered;
+      }
+      if (anchorFallbackLastTrigger && anchorFallbackLastTrigger.isConnected) return anchorFallbackLastTrigger;
+      if (anchorFallbackLastHovered && anchorFallbackLastHovered.isConnected) return anchorFallbackLastHovered;
+      const expanded = document.querySelectorAll('[aria-expanded="true"][aria-haspopup]');
+      return expanded.length === 1 ? expanded[0] : null;
+    }
+
+    // 只在值确实变化时写入：MutationObserver 会观察 style，重复写入会自激成死循环。
+    function setAnchorFallbackStyle(el, prop, value) {
+      try {
+        if (el.style.getPropertyValue(prop) === value && el.style.getPropertyPriority(prop) === "important") return;
+        el.style.setProperty(prop, value, "important");
+      } catch { /* 忽略单条写入失败 */ }
+    }
+
+    // 悬浮预览卡（HoverCard compact）用 --dsh-hover-preview-fade 内联变量标记自身。
+    function isHoverCardPopup(el) {
+      return !el.getAttribute("data-anchor-side")
+        && el.style.getPropertyValue("--dsh-hover-preview-fade") !== "";
+    }
+
+    function applyAnchorFallbackPosition(el) {
+      const anchor = resolveAnchorFallbackTarget(el);
+      if (!anchor || !el.isConnected) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return false;
+      let anchorRect = anchor.getBoundingClientRect();
+      // 锚点容器可能只是包裹一层脱离文档流的子节点（自身 0×0）：依次退回指针下的元素、
+      // 最近悬停目标，取第一个有实际尺寸的矩形；都拿不到才按 0×0 处理（会被夹到边距）。
+      if (!isUsableAnchorRect(anchorRect)) {
+        const fallbacks = [hoverPointTarget(el), anchorFallbackLastHovered];
+        for (const candidate of fallbacks) {
+          if (!candidate || !candidate.isConnected) continue;
+          const candidateRect = candidate.getBoundingClientRect();
+          if (isUsableAnchorRect(candidateRect)) {
+            anchorRect = candidateRect;
+            break;
+          }
+        }
+      }
+      // 悬浮预览卡（HoverCard compact）在 Chromium 里贴在行的右/左侧（position-area），
+      // 默认按“下方”回退会盖住下一行；用其自带的 --dsh-hover-preview-fade 标记识别，
+      // 优先贴在右侧（右侧放不下自动翻到左侧）。
+      const hoverCard = isHoverCardPopup(el);
+      const placement = resolveAnchoredPlacement({
+        anchor: {
+          left: anchorRect.left, top: anchorRect.top,
+          right: anchorRect.right, bottom: anchorRect.bottom,
+          width: anchorRect.width, height: anchorRect.height,
+        },
+        popup: { width: rect.width, height: rect.height },
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        side: el.getAttribute("data-anchor-side") || (hoverCard ? "right" : ""),
+        align: el.getAttribute("data-anchor-align") || "",
+      });
+      setAnchorFallbackStyle(el, "position", "fixed");
+      setAnchorFallbackStyle(el, "top", placement.top + "px");
+      setAnchorFallbackStyle(el, "left", placement.left + "px");
+      setAnchorFallbackStyle(el, "right", "auto");
+      setAnchorFallbackStyle(el, "bottom", "auto");
+      setAnchorFallbackStyle(el, "margin", "0");
+      // DSH 用 anchor-size(width) 让菜单与触发按钮等宽，WebKit 会丢弃该声明，
+      // 这里按锚点宽度补一个 min-width（不超视口，避免横向溢出）。
+      if (el.hasAttribute("data-match-anchor-width") && anchorRect.width > 0) {
+        const cap = Math.max(0, window.innerWidth - 2 * ANCHOR_FALLBACK_MARGIN);
+        setAnchorFallbackStyle(el, "min-width", Math.min(anchorRect.width, cap) + "px");
+      }
+      return true;
+    }
+
+    // macOS 下 MenuSurface 还会 portal 一层不透明背景（锚点同样失效 → 0×0 或错位）。
+    // 按共享的 --dsh-menu-anchor 变量找到对应菜单，直接把背景覆盖到菜单矩形上。
+    function applyAnchorFallbackBacking(el) {
+      const key = el.style.getPropertyValue("--dsh-menu-anchor");
+      if (!key) return;
+      const menus = document.querySelectorAll("[data-menu-material]");
+      for (const menu of menus) {
+        if (menu.style.getPropertyValue("--dsh-menu-anchor") !== key) continue;
+        const rect = menu.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) return;
+        setAnchorFallbackStyle(el, "position", "fixed");
+        setAnchorFallbackStyle(el, "left", rect.left + "px");
+        setAnchorFallbackStyle(el, "top", rect.top + "px");
+        setAnchorFallbackStyle(el, "width", rect.width + "px");
+        setAnchorFallbackStyle(el, "height", rect.height + "px");
+        setAnchorFallbackStyle(el, "right", "auto");
+        setAnchorFallbackStyle(el, "bottom", "auto");
+        return;
+      }
+    }
+
+    // 首次定位前临时隐藏（保留元素原有的 visibility，恢复时原样还原/移除本属性）。
+    function hideAnchorFallbackUntilPositioned(el) {
+      if (!anchorFallbackGuard) return;
+      if (anchorFallbackGuard.has(el)) return;
+      const previous = [el.style.getPropertyValue("visibility"), el.style.getPropertyPriority("visibility")];
+      anchorFallbackGuard.set(el, previous);
+      try { el.style.setProperty("visibility", "hidden", "important"); } catch { /* 忽略 */ }
+    }
+
+    function revealAnchorFallback(el) {
+      if (!anchorFallbackGuard) return;
+      const previous = anchorFallbackGuard.get(el);
+      if (previous === undefined) return;
+      anchorFallbackGuard.delete(el);
+      try {
+        if (previous[0] !== "" || previous[1] !== "") el.style.setProperty("visibility", previous[0], previous[1]);
+        else el.style.removeProperty("visibility");
+      } catch { /* 忽略 */ }
+    }
+
+    // 对单个浮层：首次出现先隐藏 → 测量定位 → 成功即恢复；失败保持隐藏并排重试，
+    // 重试有上限，避免元素永久不可见（此时按原样显示，退回旧行为）。
+    function positionAnchorFallbackTarget(el, retries) {
+      if (!el || !el.isConnected || el.hasAttribute("data-menu-backing")) return;
+      if (anchorFallbackResizeObserver && anchorFallbackObserved && !anchorFallbackObserved.has(el)) {
+        anchorFallbackObserved.add(el);
+        anchorFallbackResizeObserver.observe(el);
+      }
+      const firstSight = anchorFallbackSeen === null || !anchorFallbackSeen.has(el);
+      if (firstSight && anchorFallbackSeen) {
+        anchorFallbackSeen.add(el);
+        hideAnchorFallbackUntilPositioned(el);
+      }
+      let positioned = false;
+      try { positioned = applyAnchorFallbackPosition(el) === true; } catch { positioned = false; }
+      if (positioned) {
+        revealAnchorFallback(el);
+        return;
+      }
+      const attempt = retries === undefined ? 0 : retries;
+      if (attempt < 20) {
+        setTimeout(function () {
+          if (el.isConnected) positionAnchorFallbackTarget(el, attempt + 1);
+        }, 16);
+        return;
+      }
+      // 兜底：多次仍失败就恢复可见，绝不把界面永久藏住。
+      revealAnchorFallback(el);
+    }
+
+    function positionAnchorFallbackBackings() {
+      const backings = document.querySelectorAll("[data-menu-backing]");
+      for (const backing of backings) applyAnchorFallbackBacking(backing);
+    }
+
+    function positionAnchorFallbacks() {
+      anchorFallbackScheduled = false;
+      anchorFallbackLastSync = Date.now();
+      try {
+        const targets = collectAnchorFallbackTargets();
+        for (const el of targets) positionAnchorFallbackTarget(el);
+        positionAnchorFallbackBackings();
+      } catch (error) {
+        console.warn("[dsh-vscode-bridge] anchor fallback failed: " + String((error && error.message) || error));
+      }
+    }
+
+    // 用 setTimeout 而非 requestAnimationFrame：编辑器后台/未聚焦时 rAF 可能被暂停，
+    // 而浮层仍需立即落位；16ms 合并且足够早，避免持续重排。
+    function scheduleAnchorFallback() {
+      if (anchorFallbackScheduled) return;
+      anchorFallbackScheduled = true;
+      setTimeout(positionAnchorFallbacks, 16);
+    }
+
+    // 判断一个元素是否属于需要回退定位的浮层（供增量扫描使用）。
+    function isAnchorFallbackCandidate(el) {
+      if (!el || el.nodeType !== 1) return false;
+      if (readAnchorStyleValue(el, "position-anchor", "positionAnchor")) return true;
+      if (!el.id) return false;
+      const controller = findElementByAriaControls(el.id);
+      if (!controller || controller.getAttribute("aria-expanded") !== "true") return false;
+      let position = "";
+      try { position = window.getComputedStyle(el).position; } catch { return false; }
+      return position === "fixed";
+    }
+
+    // 只扫描本次新增的子树（流式输出新增的多是文本节点，开销可忽略）。
+    function collectAnchorFallbackTargetsIn(nodes) {
+      const targets = [];
+      const push = (el) => {
+        if (targets.indexOf(el) === -1 && isAnchorFallbackCandidate(el)) targets.push(el);
+      };
+      for (const node of nodes) {
+        if (!node || node.nodeType !== 1) continue;
+        push(node);
+        if (typeof node.querySelectorAll !== "function") continue;
+        const styled = node.querySelectorAll("[style]");
+        for (const el of styled) push(el);
+      }
+      return targets;
+    }
+
+    // MutationObserver 回调（微任务，先于绘制）：
+    //  - 新增元素：同步增量定位，保证浮层第一次绘制就在正确位置（消除首帧闪烁）；
+    //  - 属性变化（display/class/aria-expanded 等）：16ms 合并后全量重算，不影响首帧。
+    function handleAnchorFallbackMutations(records) {
+      const added = [];
+      const attributeTargets = [];
+      const summary = [];
+      for (const record of records) {
+        let addedElementCount = 0;
+        if (record.type === "childList") {
+          for (const node of record.addedNodes) {
+            if (node && node.nodeType === 1) {
+              added.push(node);
+              addedElementCount += 1;
+            }
+          }
+        } else if (record.target && record.target.nodeType === 1) {
+          // 已挂载元素通过 display/class/style 切换显示：同步处理该元素，
+          // 保证“首次可见”的那一帧就已经在正确位置（悬停 tips 偶发闪烁的来源）。
+          attributeTargets.push(record.target);
+        }
+        summary.push({ type: record.type, addedElementCount: addedElementCount });
+      }
+      const plan = planAnchorFallbackFlush(summary);
+      if (plan.sync && added.length > 0) {
+        try {
+          const targets = collectAnchorFallbackTargetsIn(added);
+          for (const el of targets) positionAnchorFallbackTarget(el);
+          positionAnchorFallbackBackings();
+        } catch (error) {
+          console.warn("[dsh-vscode-bridge] anchor fallback (incremental) failed: " + String((error && error.message) || error));
+        }
+      }
+      if (attributeTargets.length > 0) {
+        try {
+          for (const target of attributeTargets) {
+            if (isAnchorFallbackCandidate(target)) positionAnchorFallbackTarget(target);
+          }
+          positionAnchorFallbackBackings();
+        } catch (error) {
+          console.warn("[dsh-vscode-bridge] anchor fallback (attribute) failed: " + String((error && error.message) || error));
+        }
+      }
+      if (plan.full) scheduleAnchorFallback();
+    }
+
+    function installAnchorPositioningFallback() {
+      if (typeof window === "undefined" || typeof document === "undefined") return false;
+      let supports = null;
+      try {
+        supports = typeof CSS !== "undefined" && typeof CSS.supports === "function"
+          ? (function (decl) { return CSS.supports(decl); })
+          : null;
+      } catch {
+        supports = null;
+      }
+      if (!needsAnchorPositioningFallback(supports)) return false;
+      document.addEventListener("pointerover", rememberAnchorFallbackHover, true);
+      document.addEventListener("pointermove", rememberAnchorFallbackHover, true);
+      document.addEventListener("pointerdown", rememberAnchorFallbackTrigger, true);
+      document.addEventListener("click", rememberAnchorFallbackTrigger, true);
+      window.addEventListener("resize", scheduleAnchorFallback);
+      window.addEventListener("scroll", scheduleAnchorFallback, true);
+      if (typeof ResizeObserver === "function") {
+        anchorFallbackResizeObserver = new ResizeObserver(scheduleAnchorFallback);
+      }
+      const root = document.documentElement || document.body;
+      if (root && typeof MutationObserver === "function") {
+        new MutationObserver(handleAnchorFallbackMutations).observe(root, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ["style", "class", "hidden", "inert", "open"],
+        });
+      }
+      window.__dshVscodeAnchorFallback = true; // 观测锚点（供回归/排障）
+      console.log("[dsh-vscode-bridge] CSS anchor positioning unsupported; JS fallback installed");
+      positionAnchorFallbacks();
+      return true;
+    }
+
     // —— 入口：立即可绑定的拦截先挂载；图片捕获在握手后才绑定 ——
     bindLinkInterception();
     bindImageCapture(); // 附件图片捕获常驻挂载（未握手/关闭时经 imageFallbackEnabled 过滤，零干扰）
     interceptPromptFetch(); // fetch 拦截常驻挂载（内部用开关过滤，未握手/关闭时零干扰）
     bindPageCleanup();
+    installAnchorPositioningFallback();
     window.addEventListener("message", onParentMessage);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("contextmenu", onContextMenu, true);

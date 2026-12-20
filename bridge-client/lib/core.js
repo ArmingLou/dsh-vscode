@@ -1079,3 +1079,128 @@ export function shouldCollapseSidebarButton(info) {
   return isCollapse && !isOpen;
 }
 
+
+// ——————————————————————————————————————————————————————————————
+// CSS 锚点定位回退（WebKit / Safari 不支持 anchor-name / position-anchor / anchor()）
+// 背景：DSH 网页的 portal 菜单/浮层用 CSS Anchor Positioning 贴到触发按钮旁；
+// Chromium 支持，WebKit 会把含 anchor() 的 top/left/inset 声明整体丢弃 →
+// position:fixed 的元素退化为 static 位置，浮层落在 webview 角落。
+// 本段只放纯函数（无 DOM）：坐标计算与特性判定，供 client.js 绑定真实元素。
+// ——————————————————————————————————————————————————————————————
+
+/** 回退定位时与视口边缘保留的安全边距（px），与 DSH 菜单的 12px 窗口边距对齐。 */
+export const ANCHOR_FALLBACK_MARGIN = 12;
+
+/** 回退定位时锚点与浮层之间的间隙（px），与 DSH 菜单的 4px 间隙对齐。 */
+export const ANCHOR_FALLBACK_GAP = 4;
+
+/**
+ * 判断是否需要安装锚点定位回退。
+ * 只有同时支持 position-anchor 与 anchor() 才认为浏览器原生可用；任一不支持
+ * （尤其是 WebKit）都必须回退，因为缺少 anchor() 会让定位声明整条失效。
+ * supports 参数便于单测注入；未提供时视为不支持（保守回退）。
+ */
+export function needsAnchorPositioningFallback(supports) {
+  if (typeof supports !== 'function') return true;
+  try {
+    return !(supports('position-anchor: --dsh-probe') && supports('top: anchor(bottom)'));
+  } catch {
+    return true;
+  }
+}
+
+/** 归一化浮层偏好方向：仅认 top/right/left，其余（含空值）一律按 bottom。 */
+export function normalizeAnchorSide(side) {
+  const s = typeof side === 'string' ? side.trim().toLowerCase() : '';
+  return s === 'top' || s === 'right' || s === 'left' ? s : 'bottom';
+}
+
+/**
+ * 计算浮层的固定定位坐标（回退用，纯函数）。
+ * @param input 必填 anchor/popup/viewport（均为 {left,top,right,bottom} 或 {width,height} 形状），
+ *   可选 side（bottom/top/right/left）、align（start/end）、margin、gap。
+ * @returns {{ top: number, left: number, side: string }} 最终坐标与实际落位方向。
+ * 规则：
+ *  ① 按偏好方向贴靠锚点（bottom 在下方、top 在上方、right 在右侧）；
+ *  ② 主方向放不下就翻转到对侧（bottom↔top、right↔left）；
+ *  ③ 对齐：bottom/top 时 start 左对齐锚点左边、end 右对齐锚点右边；
+ *  ④ 最后夹紧到视口内（保留 margin），浮层比视口还大时贴住起始边距。
+ */
+export function resolveAnchoredPlacement(input) {
+  const anchor = input && input.anchor ? input.anchor : { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  const popup = input && input.popup ? input.popup : { width: 0, height: 0 };
+  const viewport = input && input.viewport ? input.viewport : { width: 0, height: 0 };
+  const margin = input && typeof input.margin === 'number' ? input.margin : ANCHOR_FALLBACK_MARGIN;
+  const gap = input && typeof input.gap === 'number' ? input.gap : ANCHOR_FALLBACK_GAP;
+  const align = input && input.align === 'end' ? 'end' : 'start';
+  const width = Math.max(0, Number(popup.width) || 0);
+  const height = Math.max(0, Number(popup.height) || 0);
+  const vw = Math.max(0, Number(viewport.width) || 0);
+  const vh = Math.max(0, Number(viewport.height) || 0);
+  const maxLeft = Math.max(margin, vw - margin - width);
+  const maxTop = Math.max(margin, vh - margin - height);
+  const preferred = normalizeAnchorSide(input && input.side);
+  let side = preferred;
+  let top;
+  let left;
+  if (preferred === 'top') {
+    top = anchor.top - gap - height;
+    if (top < margin) {
+      side = 'bottom';
+      top = anchor.bottom + gap;
+    }
+    left = align === 'end' ? anchor.right - width : anchor.left;
+  } else if (preferred === 'right') {
+    left = anchor.right + gap;
+    if (left + width > vw - margin) {
+      side = 'left';
+      left = anchor.left - gap - width;
+    }
+    top = anchor.top;
+  } else {
+    top = anchor.bottom + gap;
+    if (top + height > vh - margin) {
+      side = 'top';
+      top = anchor.top - gap - height;
+    }
+    left = align === 'end' ? anchor.right - width : anchor.left;
+  }
+  if (left < margin || left > maxLeft) left = Math.min(Math.max(left, margin), maxLeft);
+  if (top < margin || top > maxTop) top = Math.min(Math.max(top, margin), maxTop);
+  return { top, left, side };
+}
+
+/**
+ * 规划一次 MutationObserver 批次的处理方式（纯函数，供首帧防闪逻辑复用）：
+ *  - 批次里只要有新增元素（如浮层刚挂载），就必须同步定位（回调是微任务，先于绘制，
+ *    可以做到浮层第一帧就在正确位置，避免先闪一下再跳）；
+ *  - 只有属性变化（display/class/aria-expanded 等）时可以异步合并，交给 16ms 调度。
+ * @param records 形如 [{ type: 'childList', addedElementCount: 1 }, { type: 'attributes' }]
+ * @returns {{ sync: boolean, full: boolean }} sync=同步处理新增元素；full=稍后全量重算
+ */
+export function planAnchorFallbackFlush(records) {
+  let sync = false;
+  let full = false;
+  const list = Array.isArray(records) ? records : [];
+  for (const record of list) {
+    if (!record) continue;
+    if (record.type === 'childList') {
+      if ((Number(record.addedElementCount) || 0) > 0) sync = true;
+    } else {
+      full = true;
+    }
+  }
+  return { sync, full };
+}
+
+/**
+ * 锚点矩形是否可用于定位：宽和高都必须大于 0。
+ * 典型陷阱：包裹层只含脱离文档流的子节点时宽度为 0（高度仍可能来自行盒），
+ * 单轴为 0 的矩形会把浮层夹到视口边距，造成“先闪到角落再跳回”。
+ */
+export function isUsableAnchorRect(rect) {
+  if (!rect) return false;
+  const width = Number(rect.width);
+  const height = Number(rect.height);
+  return width > 0 && height > 0;
+}

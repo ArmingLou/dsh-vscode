@@ -306,3 +306,63 @@ export interface SidebarToggleInfo {
  * @returns true 仅当按钮处于「展开态」（点击会折叠）；已折叠或语义不明返回 false
  */
 export function shouldCollapseSidebarButton(info: SidebarToggleInfo | null | undefined): boolean;
+
+// —— CSS 锚点定位回退（WebKit 兼容）——
+
+/** 回退定位的视口安全边距（px） */
+export const ANCHOR_FALLBACK_MARGIN: number;
+
+/** 回退定位的锚点/浮层间隙（px） */
+export const ANCHOR_FALLBACK_GAP: number;
+
+/** 类似 CSS.supports 的判定函数；传入 null 视为不支持（保守回退） */
+export type AnchorSupportProbe = ((declaration: string) => boolean) | null;
+
+/** 缺少 position-anchor 或 anchor() 任一能力时返回 true（需要 JS 回退） */
+export function needsAnchorPositioningFallback(supports: AnchorSupportProbe): boolean;
+
+/** 归一化浮层偏好方向：仅 top/right/left，其余按 bottom */
+export function normalizeAnchorSide(side: string | null | undefined): 'top' | 'right' | 'left' | 'bottom';
+
+/** 锚点矩形（getBoundingClientRect 形状） */
+export interface AnchorRectLike {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+/** 回退定位输入 */
+export interface AnchoredPlacementInput {
+  anchor: AnchorRectLike;
+  popup: { width: number; height: number };
+  viewport: { width: number; height: number };
+  side?: string | null;
+  align?: string | null;
+  margin?: number;
+  gap?: number;
+}
+
+/** 回退定位结果：最终固定坐标与实际落位方向 */
+export interface AnchoredPlacement {
+  top: number;
+  left: number;
+  side: 'top' | 'right' | 'left' | 'bottom';
+}
+
+/** 计算贴靠锚点的固定定位坐标（含翻转与视口夹紧） */
+export function resolveAnchoredPlacement(input: AnchoredPlacementInput): AnchoredPlacement;
+
+/** 一次 MutationObserver 记录的精简形态（只关心类型与新增元素数量） */
+export interface AnchorMutationSummary {
+  type: string;
+  addedElementCount?: number;
+}
+
+/** 规划回退定位的处理方式：sync=同步处理新增元素（先于绘制），full=稍后全量重算 */
+export function planAnchorFallbackFlush(records: AnchorMutationSummary[]): { sync: boolean; full: boolean };
+
+/** 锚点矩形是否可用（宽、高都必须 > 0）；单轴为 0 时需退回更可靠的锚点 */
+export function isUsableAnchorRect(rect: { width: number; height: number } | null | undefined): boolean;
