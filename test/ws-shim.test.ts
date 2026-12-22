@@ -74,6 +74,8 @@ interface ShimEnv {
 function loadShim(config: {
   ua: string;
   search?: string;
+  /** 模拟代理注入的 window.__DSH_WS_TRANSPORT__（缺省不设置，走 auto） */
+  transport?: 'auto' | 'native' | 'tunnel';
   fetchImpl: (url: string, init?: { method?: string; body?: string }) => Promise<FakeResponse>;
 }): ShimEnv {
   const location = {
@@ -85,7 +87,7 @@ function loadShim(config: {
   };
   const pageHandlers: Array<() => void> = [];
   const beacons: string[] = [];
-  const win = {
+  const win: Record<string, unknown> = {
     location,
     WebSocket: FakeNativeWS as unknown,
     addEventListener: (type: string, fn: () => void) => {
@@ -93,6 +95,7 @@ function loadShim(config: {
     },
     removeEventListener: () => undefined,
   };
+  if (config.transport !== undefined) win.__DSH_WS_TRANSPORT__ = config.transport;
   const sandbox: Record<string, unknown> = {
     window: win,
     navigator: {
@@ -125,7 +128,7 @@ function loadShim(config: {
   vm.createContext(sandbox);
   vm.runInContext(WS_SHIM_JS, sandbox);
   return {
-    win,
+    win: win as unknown as ShimEnv['win'],
     pageHide: () => {
       for (const handler of pageHandlers.slice()) handler();
     },
@@ -455,4 +458,46 @@ test('shim：close 排在已排队 send 之后（pending send 不被丢弃）', 
   gateA.resolve();
   await until(() => order.includes('close'));
   assert.deepEqual(order, ['send:A', 'send:B', 'close'], 'close 必须排在所有已排队 send 之后');
+});
+
+test('shim：dsh.wsTransport=native 时即使 WebKit 也保持原生 WebSocket', () => {
+  const env = loadShim({ ua: WEBKIT_UA, transport: 'native', fetchImpl: () => Promise.resolve(response({})) });
+  assert.equal(env.win.WebSocket, FakeNativeWS, 'native 模式不得替换 window.WebSocket');
+});
+
+test('shim：dsh.wsTransport=auto 时 WebKit 仍走隧道（替换 window.WebSocket）', () => {
+  const env = loadShim({ ua: WEBKIT_UA, transport: 'auto', fetchImpl: () => Promise.resolve(response({})) });
+  assert.notEqual(env.win.WebSocket, FakeNativeWS, 'auto + WebKit 应替换为隧道 WebSocket');
+});
+
+test('shim：dsh.wsTransport=tunnel 时即使 Chromium 也走隧道', () => {
+  const env = loadShim({ ua: CHROMIUM_UA, transport: 'tunnel', fetchImpl: () => Promise.resolve(response({})) });
+  assert.notEqual(env.win.WebSocket, FakeNativeWS, 'tunnel 模式在 Chromium 下也必须替换为隧道');
+});
+
+test('shim：dsh.wsTransport=native 时 Chromium 保持原生 WebSocket', () => {
+  const env = loadShim({ ua: CHROMIUM_UA, transport: 'native', fetchImpl: () => Promise.resolve(response({})) });
+  assert.equal(env.win.WebSocket, FakeNativeWS);
+});
+
+test('shim：dsh.wsTransport=tunnel 时 WebKit 仍走隧道', () => {
+  const env = loadShim({ ua: WEBKIT_UA, transport: 'tunnel', fetchImpl: () => Promise.resolve(response({})) });
+  assert.notEqual(env.win.WebSocket, FakeNativeWS);
+});
+
+test('shim：URL 调试参数 dsh_native_ws=1 优先级高于 tunnel 配置（强制原生）', () => {
+  const env = loadShim({
+    ua: WEBKIT_UA,
+    transport: 'tunnel',
+    search: '?dsh_native_ws=1',
+    fetchImpl: () => Promise.resolve(response({})),
+  });
+  assert.equal(env.win.WebSocket, FakeNativeWS, 'URL 参数应覆盖 dsh.wsTransport');
+});
+
+test('shim：非法传输标记回落 auto（WebKit 走隧道、Chromium 原生）', () => {
+  const webkit = loadShim({ ua: WEBKIT_UA, transport: 'retry' as unknown as 'auto', fetchImpl: () => Promise.resolve(response({})) });
+  assert.notEqual(webkit.win.WebSocket, FakeNativeWS, '非法值在 WebKit 下按 auto 走隧道');
+  const chromium = loadShim({ ua: CHROMIUM_UA, transport: 'retry' as unknown as 'auto', fetchImpl: () => Promise.resolve(response({})) });
+  assert.equal(chromium.win.WebSocket, FakeNativeWS, '非法值在 Chromium 下按 auto 用原生');
 });

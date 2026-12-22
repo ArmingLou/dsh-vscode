@@ -83,6 +83,7 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     externalToken: config.externalToken, // 复用外部已启动实例的访问令牌（dsh.externalToken）
     rememberLaunchToken: config.rememberLaunchToken, // 记住并自动重试最后一次启动令牌（dsh.rememberLaunchToken）
     proxyPort: config.proxyPort, // 面板代理监听端口（dsh.proxyPort）
+    wsTransport: config.wsTransport, // 页面 WebSocket 传输方式（dsh.wsTransport）
     timeoutMs: 3000,
     startupProbeTimeoutMs: STARTUP_PROBE_TIMEOUT_MS,
     pollMs: 500,

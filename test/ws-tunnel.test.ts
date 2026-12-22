@@ -264,6 +264,38 @@ test('HTML 注入：ws-shim.js 在 restore.js 之前', async () => {
   }
 });
 
+test('HTML 注入：默认注入 auto 传输标记，且先于 ws-shim.js', async () => {
+  const dsh = await serveFakeDsh();
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });
+  try {
+    await proxy.start();
+    const body = await (await fetch(proxy.url)).text();
+    const markerAt = body.indexOf('window.__DSH_WS_TRANSPORT__');
+    const shimAt = body.indexOf('/__dsh_vscode/ws-shim.js');
+    assert.ok(markerAt >= 0, '默认应注入传输模式标记');
+    assert.ok(body.includes('window.__DSH_WS_TRANSPORT__="auto"'), '默认模式应为 auto');
+    assert.ok(markerAt < shimAt, '模式标记必须先于 ws-shim.js');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('HTML 注入：dsh.wsTransport=tunnel/native 正确写入页面标记', async () => {
+  for (const mode of ['tunnel', 'native'] as const) {
+    const dsh = await serveFakeDsh();
+    const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token, wsTransport: mode });
+    try {
+      await proxy.start();
+      const body = await (await fetch(proxy.url)).text();
+      assert.ok(body.includes(`window.__DSH_WS_TRANSPORT__="${mode}"`), `模式 ${mode} 应写入页面标记`);
+    } finally {
+      await proxy.stop();
+      await dsh.close();
+    }
+  }
+});
+
 test('虚拟路径：/__dsh_vscode/ws-shim.js 返回 WebSocket shim JS', async () => {
   const dsh = await serveFakeDsh();
   const proxy = new DshProxy({ target: { host: '127.0.0.1', port: dsh.port }, token: dsh.token });

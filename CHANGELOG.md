@@ -1,3 +1,16 @@
+## [99.0.16] - 2026-12-22
+
+### 新增（可手动选择面板 WebSocket 传输方式）
+
+- 新增设置项 `dsh.wsTransport`（`auto` / `native` / `tunnel`，默认 `auto`）：
+  - `auto`：保持历史行为——仅「http 页面 + WebKit 非 Chromium」自动走 `/__dsh_vscode/ws/*` HTTP 隧道，其余使用原生 WebSocket；
+  - `native`：强制原生 WebSocket，完全不替换 `window.WebSocket`（即使 RSCode/WKWebView 的混合内容拦截仍会导致连不上，由用户自行选择）；
+  - `tunnel`：强制走 HTTP 隧道，即使 Chromium/Electron 也走隧道。
+- 不做「先试原生失败再隧道」的自动回退，严格按配置执行。
+- 注入链路：面板代理在页面 `<head>` 最前面注入 `window.__DSH_WS_TRANSPORT__`，先于 `ws-shim.js` 与 DSH 模块脚本；`ws-shim` 据此决策。URL 调试参数 `?dsh_native_ws=1` 保持兼容且优先级最高（单次强制原生）。
+- 新开/重载面板后按新配置生效。
+- **测试**：新增 `auto`（WebKit 隧道 / Chromium 原生）、`native`（WebKit 仍原生）、`tunnel`（Chromium 仍隧道）与注入标记的单元测试。
+
 ## [99.0.15] - 2026-12-20
 
 ### 修复（悬停 tips 偶发首帧闪烁，99.0.14 的后续）

@@ -105,6 +105,19 @@ test('rememberLaunchToken 设置项：默认 true，类型 boolean，nls 键存�
   assert.ok(nlsZh['dsh.config.rememberLaunchToken'], 'package.nls.zh-cn.json 存在 dsh.config.rememberLaunchToken');
 });
 
+test('dsh.wsTransport 设置项：enum auto/native/tunnel，默认 auto，nls 键存在', () => {
+  const p = pkg();
+  const prop = p.contributes.configuration.properties['dsh.wsTransport'];
+  assert.ok(prop, '存在 dsh.wsTransport 设置');
+  assert.equal(prop.type, 'string');
+  assert.equal(prop.default, 'auto');
+  assert.deepEqual(prop.enum, ['auto', 'native', 'tunnel']);
+  const nls = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.nls.json'), 'utf8'));
+  assert.ok(nls['dsh.config.wsTransport'], 'package.nls.json 存在 dsh.config.wsTransport');
+  const nlsZh = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.nls.zh-cn.json'), 'utf8'));
+  assert.ok(nlsZh['dsh.config.wsTransport'], 'package.nls.zh-cn.json 存在 dsh.config.wsTransport');
+});
+
 test('v0.3.2 设置项：bridge.shortcuts 默认包含用户要求的组合键', () => {
   const p = pkg();
   const prop = p.contributes.configuration.properties['dsh.bridge.shortcuts'];

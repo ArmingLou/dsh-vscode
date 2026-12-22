@@ -1,8 +1,9 @@
 // src/service/ws-shim.ts — 注入到 DSH 页面的 WebSocket shim（document-start 执行）
 //
-// 仅在“http 页面 + WebKit 非 Chromium”（RSCode/macOS WKWebView、Linux WebKitGTK）时生效，
+// 默认（auto）仅在“http 页面 + WebKit 非 Chromium”（RSCode/macOS WKWebView、Linux WebKitGTK）时生效，
 // 把同源 ws:// 连接替换为走代理的 HTTP 隧道（/__dsh_vscode/ws/*），绕开 WebKit 对
 // 混合内容 ws://127.0.0.1 的原生拦截。普通 Chromium/Electron/Edge 继续使用原生 WebSocket。
+// 用户可通过 dsh.wsTransport（native/tunnel）严格覆盖上述自动判断，详见下方模式说明。
 //
 // 关键并发语义（与 ws-tunnel.ts 配合）：
 //   - send() 用实例内 Promise 链串行化，保证 DSH 并发 send 的到达顺序；
@@ -12,8 +13,21 @@
 //   - 所有 fetch 都带超时（AbortController），open/close 超时不会永久挂起；
 //   - 上游正常 close(1000/1001/1005) 不触发 error，wasClean=true。
 //
-// 调试：页面 URL 加 ?dsh_native_ws=1 可禁用隧道，直接用原生 WebSocket 对比。
+// 传输选择（对应配置项 dsh.wsTransport）：
+//   auto   — 保持历史行为：仅 WebKit 非 Chromium 自动走隧道，其余原生 ws；
+//   native — 强制原生 WebSocket，完全不替换（即使 WebKit 下会被混合内容拦截，由用户负责）；
+//   tunnel — 强制隧道，即使 Chromium/Electron 也走 /__dsh_vscode/ws/*。
+// 代理在页面 <head> 最前面注入 window.__DSH_WS_TRANSPORT__，本脚本据此决策。
+// 调试：页面 URL 加 ?dsh_native_ws=1 仍可强制原生（优先级最高，覆盖任何配置），便于对比。
 // 生成的是普通 ES5 风格脚本（无模板字符串/无箭头函数），兼容旧 WebKit。
+
+/** WebSocket 传输模式（dsh.wsTransport） */
+export type WsTransport = 'auto' | 'native' | 'tunnel';
+
+/** 判断任意值是否为合法的传输模式 */
+export function isWsTransport(value: unknown): value is WsTransport {
+  return value === 'auto' || value === 'native' || value === 'tunnel';
+}
 
 export const WS_SHIM_JS = String.raw`(function () {
   try {
@@ -22,12 +36,24 @@ export const WS_SHIM_JS = String.raw`(function () {
     if (!nativeWS) return;
     if (loc.protocol !== 'http:') return;
     var search = loc.search || '';
+    // URL 调试参数优先级最高：显式要求原生时直接放弃注入。
     if (search.indexOf('dsh_native_ws=1') >= 0) return;
-    var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    var isWebKit = ua.indexOf('AppleWebKit/') >= 0;
-    var isChromium = ua.indexOf('Chrome/') >= 0 || ua.indexOf('Chromium/') >= 0 ||
-      ua.indexOf('Edg/') >= 0 || ua.indexOf('Electron/') >= 0;
-    if (!isWebKit || isChromium) return;
+    // 读取代理注入的模式标记；缺失/非法时回落 auto（保持旧行为）。
+    var transport = 'auto';
+    try {
+      var configured = window.__DSH_WS_TRANSPORT__;
+      if (configured === 'native' || configured === 'tunnel' || configured === 'auto') transport = configured;
+    } catch (e0) { transport = 'auto'; }
+    // native：强制原生 WebSocket，不替换 window.WebSocket（WebKit 下可能被拦截，由用户承担）。
+    if (transport === 'native') return;
+    // tunnel：无条件注入隧道；auto：仅 WebKit 非 Chromium。
+    if (transport !== 'tunnel') {
+      var ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+      var isWebKit = ua.indexOf('AppleWebKit/') >= 0;
+      var isChromium = ua.indexOf('Chrome/') >= 0 || ua.indexOf('Chromium/') >= 0 ||
+        ua.indexOf('Edg/') >= 0 || ua.indexOf('Electron/') >= 0;
+      if (!isWebKit || isChromium) return;
+    }
 
     var BASE = loc.origin + '/__dsh_vscode/ws';
     var OPEN_TIMEOUT = 8000;

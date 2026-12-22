@@ -2,7 +2,7 @@
   "name": "dsh-vscode-panel",
   "displayName": "DSH",
   "description": "在 VS Code 侧边栏中使用 DeepSeek Harness（DSH）网页界面",
-  "version": "99.0.15",
+  "version": "99.0.16",
   "publisher": "Fengze233",
   "icon": "assets/icon.png",
   "license": "MIT",
@@ -277,6 +277,21 @@
           ],
           "default": "auto",
           "markdownDescription": "%dsh.config.bridgeWorkspaceSwitch%"
+        },
+        "dsh.wsTransport": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "native",
+            "tunnel"
+          ],
+          "enumDescriptions": [
+            "%dsh.config.wsTransport.auto%",
+            "%dsh.config.wsTransport.native%",
+            "%dsh.config.wsTransport.tunnel%"
+          ],
+          "default": "auto",
+          "markdownDescription": "%dsh.config.wsTransport%"
         }
       }
     }

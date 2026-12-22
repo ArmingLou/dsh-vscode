@@ -18,7 +18,7 @@ import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WsTunnel, WsDialError, type WsDialResult } from './ws-tunnel';
 import { directHttpGet, normalizeRequestHostname } from './http-direct';
-import { WS_SHIM_JS } from './ws-shim';
+import { WS_SHIM_JS, isWsTransport, type WsTransport } from './ws-shim';
 
 /** 转发目标（dsh 服务地址） */
 export interface DshProxyTarget {
@@ -60,6 +60,11 @@ export interface DshProxyOptions {
   wsMaxBodyBytes?: number;
   /** 隧道 self-upgrade 连接超时毫秒（默认 8000；Bun 下 upgrade 可能不触发，必须有兜底） */
   wsDialTimeoutMs?: number;
+  /**
+   * 页面 WebSocket 传输方式（dsh.wsTransport）：auto（默认）/ native（强制原生）/ tunnel（强制隧道）。
+   * 注入到页面 HTML 的 window.__DSH_WS_TRANSPORT__，由 ws-shim 据此决策；非法值回落 auto。
+   */
+  wsTransport?: WsTransport;
   log?: (line: string) => void;
 }
 
@@ -491,7 +496,10 @@ export class DshProxy {
       const raw = Buffer.concat(chunks).toString('utf8');
       // ws-shim.js 必须在 restore.js 之前执行，更必须在 DSH 模块脚本之前：
       // 它在 document-start 替换 window.WebSocket（仅 WebKit 环境），让 DSH 建流走 HTTP 隧道。
+      // 传输模式标记必须在 ws-shim.js 之前赋值（document-start 语义），供其读取 dsh.wsTransport。
+      const mode: WsTransport = isWsTransport(this.opts.wsTransport) ? this.opts.wsTransport : 'auto';
       const injectTag =
+        '<script>window.__DSH_WS_TRANSPORT__=' + JSON.stringify(mode) + ';</script>' +
         '<script src="/__dsh_vscode/ws-shim.js"></script>' +
         '<script src="/__dsh_vscode/restore.js"></script>';
       const headMatch = /<head[^>]*>/i.exec(raw);
@@ -752,6 +760,6 @@ export interface DshProxyLike {
 
 /** 默认代理工厂（管理器未注入时使用；把扩展日志接到代理日志） */
 export function createDefaultProxyFactory(log: (line: string) => void) {
-  return (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string> }): DshProxyLike =>
+  return (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string>; wsTransport?: WsTransport }): DshProxyLike =>
     new DshProxy({ ...opts, log });
 }

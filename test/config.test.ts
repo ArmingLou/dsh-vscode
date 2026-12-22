@@ -13,6 +13,7 @@ test('合法配置原样通过', () => {
     bridgeEnabled: true, workspaceRootIndex: 0, silenceWarning: false, executablePath: '',
     openInBrowser: false, remoteEnabled: false, imageFallback: true, shortcuts: DEFAULTS.shortcuts,
     externalToken: '', rememberLaunchToken: true, workspaceSwitch: 'auto', proxyPort: 0,
+    wsTransport: 'auto',
   });
 });
 
@@ -200,4 +201,14 @@ test('externalToken 归一化：接受完整 URL 或纯令牌，空串回退默�
   const r6 = normalizeConfig({ externalToken: 42 as unknown as string });
   assert.equal(r6.config.externalToken, '');
   assert.deepEqual(r6.errors, []);
+});
+
+test('dsh.wsTransport：缺省 auto，合法值原样，非法值回退并记录错误', () => {
+  assert.equal(normalizeConfig({}).config.wsTransport, 'auto');
+  assert.equal(normalizeConfig({ wsTransport: 'native' }).config.wsTransport, 'native');
+  assert.equal(normalizeConfig({ wsTransport: 'tunnel' }).config.wsTransport, 'tunnel');
+  const { config, errors } = normalizeConfig({ wsTransport: 'retry' as unknown as string });
+  assert.equal(config.wsTransport, 'auto');
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].includes('dsh.wsTransport'));
 });

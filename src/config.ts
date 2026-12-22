@@ -47,6 +47,12 @@ export interface RawDshConfig {
    * 设为 0 表示每次随机（旧行为）。非法值回落 47880（远离 dsh 端口自动 +1..+50 的候选区间）。
    */
   proxyPort?: number;
+  /**
+   * 面板页面 WebSocket 传输方式（dsh.wsTransport）：
+   * auto（默认，WebKit 非 Chromium 走 HTTP 隧道，其余原生 ws）/ native（强制原生）/
+   * tunnel（强制隧道，即使 Chromium/Electron 也走隧道）。
+   */
+  wsTransport?: string;
 }
 
 /** 规范化后的配置（均有合法默认值） */
@@ -80,6 +86,8 @@ export interface DshConfig {
   workspaceSwitch: 'auto' | 'api' | 'dom';
   /** 面板代理监听端口（0=随机，>0=固定；已校验为 0..65535 整数） */
   proxyPort: number;
+  /** 面板页面 WebSocket 传输方式（auto/native/tunnel，已校验） */
+  wsTransport: 'auto' | 'native' | 'tunnel';
 }
 
 /**
@@ -118,6 +126,7 @@ export const DEFAULTS: DshConfig = {
   rememberLaunchToken: true,
   workspaceSwitch: 'auto',
   proxyPort: 0,
+  wsTransport: 'auto',
 };
 
 /**
@@ -250,11 +259,23 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
     proxyPort = raw.proxyPort;
   }
 
+  // dsh.wsTransport：auto/native/tunnel 三值白名单。
+  // 缺失静默回退默认 auto；提供了非法值记错误并回退默认（与 workspaceSwitch 同模式）。
+  let wsTransport: 'auto' | 'native' | 'tunnel';
+  if (raw.wsTransport === undefined) {
+    wsTransport = DEFAULTS.wsTransport;
+  } else if (raw.wsTransport !== 'auto' && raw.wsTransport !== 'native' && raw.wsTransport !== 'tunnel') {
+    errors.push(`dsh.wsTransport must be one of auto/native/tunnel, got ${JSON.stringify(raw.wsTransport)}`);
+    wsTransport = DEFAULTS.wsTransport;
+  } else {
+    wsTransport = raw.wsTransport;
+  }
+
   return {
     config: {
       host, port, autoStart, stopOnExit, extraArgs, bridgeEnabled, workspaceRootIndex,
       silenceWarning, executablePath, openInBrowser, remoteEnabled, imageFallback, shortcuts,
-      externalToken, rememberLaunchToken, workspaceSwitch, proxyPort,
+      externalToken, rememberLaunchToken, workspaceSwitch, proxyPort, wsTransport,
     },
     errors,
   };
@@ -281,5 +302,6 @@ export function readConfig(): { config: DshConfig; errors: string[] } {
     rememberLaunchToken: ws.get<boolean>('rememberLaunchToken'),
     workspaceSwitch: ws.get<string>('bridge.workspaceSwitch'),
     proxyPort: ws.get<number>('proxyPort'),
+    wsTransport: ws.get<string>('wsTransport'),
   });
 }

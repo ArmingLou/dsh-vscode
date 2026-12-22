@@ -70,6 +70,12 @@ export interface ManagerOptions {
    * 固定端口让 iframe origin 稳定，重连后保留 localStorage 状态。
    */
   proxyPort?: number;
+  /**
+   * 面板页面 WebSocket 传输方式（dsh.wsTransport）：
+   * auto（默认，WebKit 非 Chromium 走 HTTP 隧道）/ native（强制原生）/ tunnel（强制隧道）。
+   * 透传给面板代理，由其在页面注入传输模式标记，供 ws-shim 决策。
+   */
+  wsTransport?: 'auto' | 'native' | 'tunnel';
 }
 
 /**
@@ -251,7 +257,7 @@ export interface ManagerDeps {
    * 新版 dsh 的 SameSite=Strict 会话 Cookie 在 VS Code webview（跨站子框架）中无法回传，
    * 面板必须经扩展宿主代理访问；旧版 dsh 无令牌时不需要代理。
    */
-  proxyFactory?: (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string> }) => DshProxyLike;
+  proxyFactory?: (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string>; wsTransport?: 'auto' | 'native' | 'tunnel' }) => DshProxyLike;
 }
 
 /**
@@ -2153,10 +2159,11 @@ export class ServiceManager {
       this.deps.log('[proxy] 令牌未解析到（新版 dsh 启动行尚未输出）或旧版无令牌，跳过建代理');
       return;
     }
-    // key 含令牌或 Cookie 会话标记：任一变化时重建代理并重新交换
-    const key = token
+    // key 含令牌或 Cookie 会话标记，以及 WebSocket 传输方式：任一变化时重建代理。
+    // 传输方式决定注入到页面的 window.__DSH_WS_TRANSPORT__，旧代理无法在中途改变（需重载面板生效）。
+    const key = (token
       ? `${token}@${this.opts.host}:${this.opts.port}`
-      : `cookie@${this.opts.host}:${this.opts.port}`;
+      : `cookie@${this.opts.host}:${this.opts.port}`) + `@ws=${this.opts.wsTransport ?? 'auto'}`;
     if (this.proxy && this.proxyKey === key) return;
     await this.stopProxy();
     // 记录本轮代次：await proxy.start() 期间若 stopProxy 被调用（停止/重启/意外退出），
@@ -2172,6 +2179,7 @@ export class ServiceManager {
           initialCookie: token ? undefined : cookie ?? undefined,
           proxyPort: this.opts.proxyPort ?? 0,
           storageSnapshotGetter: this.deps.storageSnapshotGetter,
+          wsTransport: this.opts.wsTransport ?? 'auto',
         });
         await proxy.start();
         if (this.proxyGeneration !== generation) {
@@ -2233,6 +2241,7 @@ export class ServiceManager {
     const hostChanged = this.opts.host !== opts.host;
     const targetChanged = hostChanged || portActuallyChanged;
     const tokenChanged = this.opts.externalToken !== opts.externalToken;
+    const transportChanged = (this.opts.wsTransport ?? 'auto') !== (opts.wsTransport ?? 'auto');
     this.originalPort = opts.port;
     if (!portActuallyChanged && this.opts.port !== opts.port) {
       opts = { ...opts, port: this.opts.port };
@@ -2256,6 +2265,14 @@ export class ServiceManager {
       void (async () => {
         await this.ensureProxy(); // key 含令牌：变化时自动重建代理并重新交换
         this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+      })();
+    } else if (transportChanged && this.snapshot.state === 'ready') {
+      // WebSocket 传输方式变化：页面注入标记由代理生成，重建代理以让新配置在下次面板重载时生效
+      this.proxyKey = null;
+      void (async () => {
+        await this.stopProxy();
+        await this.ensureProxy();
+        this.set({ embedUrl: this.proxy?.url ?? null });
       })();
     }
     return Promise.resolve(this.getSnapshot());

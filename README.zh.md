@@ -143,6 +143,7 @@ npm run package        # 产出 dsh-vscode.vsix，再按方式二安装
 | `dsh.openInBrowser` | `false` | 服务启动后在默认浏览器中打开 DSH 页面（关闭时向 `dsh web` 传递 `--no-open`） |
 | `dsh.remote.enabled` | `false` | 启用远程场景（SSH Remote / WSL / Dev Containers / Codespaces）：在远端运行 dsh，经 VS Code 隧道在面板中打开（默认关闭；开启后需重载窗口生效） |
 | `dsh.image.fallback` | `true` | 当前模型无视觉能力时，把上传图片以文件路径形式随消息发送而不报错（文件缓存在会话工作目录，面板关闭时清理） |
+| `dsh.wsTransport` | `auto` | 面板页面的 WebSocket 传输方式：`auto`（仅 WebKit 非 Chromium 走隧道，其余原生）、`native`（始终原生，WebKit 下可能被混合内容拦截）、`tunnel`（始终走 HTTP 隧道，Chromium/Electron 也走）。不做自动回退；URL 加 `?dsh_native_ws=1` 仍可单次强制原生调试。新开/重载面板后生效 |
 
 ## 🌍 多语言
 
