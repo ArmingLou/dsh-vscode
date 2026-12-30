@@ -250,8 +250,13 @@ export interface ManagerDeps {
   proxyFirstExchangeGraceMs?: number;
   /** 崩溃自愈 Cookie 复用的宽限重试间隔（毫秒，默认 1000；单测注入小值缩短用例耗时） */
   cookieGraceDelayMs?: number;
-  /** 启动总超时（毫秒，默认 15000） */
+  /** 启动总超时（毫秒，默认 120000；捕获 dsh web 启动行后允许续期一次，累计总上限默认 180000） */
   startTimeoutMs?: number;
+  /**
+   * 手动重连时「自启子进程仍存活但尚未就绪」的有界等待预算（毫秒，默认 120000）。
+   * 每次探测使用启动宽限超时（startupProbeTimeoutMs），预算耗尽仍非 dsh 则停止旧子进程并重启。
+   */
+  reconnectWaitTimeoutMs?: number;
   /**
    * 面板嵌入代理工厂（默认创建真实 DshProxy；单测注入假实现）。
    * 新版 dsh 的 SameSite=Strict 会话 Cookie 在 VS Code webview（跨站子框架）中无法回传，
@@ -448,8 +453,10 @@ export type OwnedStopDecision = 'stop' | 'handover' | 'cancel';
  */
 export type OwnedStopOutcome = 'stopped' | 'handover' | 'no-others' | 'unknown' | 'cancel';
 
-/** 启动总超时默认值（毫秒）——dsh 冷启动约 14s，留 4x 余量覆盖慢机/多实例；按用户决定固定 60s */
-const DEFAULT_START_TIMEOUT_MS = 60000;
+/** 启动总超时默认值（毫秒）——dsh 0.4.0-rc.2 实测冷启动可达 48–73s，取 120s 留余量 */
+const DEFAULT_START_TIMEOUT_MS = 120000;
+/** 捕获启动令牌后续期的累计总等待上限（毫秒）：默认 120s 续期后累计不超过 180s，避免无限拖长 */
+const DEFAULT_START_RENEW_TOTAL_CAP_MS = 180000;
 /** 启动阶段单次探测超时默认值（毫秒）：冷启动令牌交换偶发 >3s，运行期仍用 opts.timeoutMs */
 const DEFAULT_STARTUP_PROBE_TIMEOUT_MS = 8000;
 /** 初始探测 foreign 时、回退换端口前的复探默认次数/间隔（毫秒） */
@@ -549,6 +556,9 @@ export class ServiceManager {
   /** 配置中设定的原始端口（不含运行时 fallback），reconfigure 用来判定端口是否真正变更 */
   private originalPort: number;
   private disposed = false;
+  /** 手动重连有界等待中的轮询定时器与唤醒回调（dispose 时清理并提前唤醒，避免悬挂等待） */
+  private reconnectWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectWaitResolve: (() => void) | null = null;
   /**
    * 退出移交标志：releaseOnExit 判定「仍有其他窗口在使用（移交）」或「stopOnExit=false
    * 服务留守」时置位，父进程 exit 钩子据此跳过兜底杀子进程（最后一次 spawn 时复位，
@@ -710,7 +720,10 @@ export class ServiceManager {
 
   /** 确保服务就绪：复用已有 / 自动启动（幂等：并发调用共享同一次流程） */
   ensureRunning(): Promise<ServiceSnapshot> {
-    if (this.op) return this.op;
+    if (this.op) {
+      this.deps.log('[process] ensureRunning 与进行中的操作合并：复用同一启动流程');
+      return this.op;
+    }
     if (this.snapshot.state === 'ready') return Promise.resolve(this.getSnapshot());
     this.stopRequested = false; // 新一轮启动流程重置停止标志
     this.op = this.doStart().finally(() => {
@@ -721,7 +734,10 @@ export class ServiceManager {
 
   /** 重启：停掉自己启动的服务后重新走启动流程 */
   restart(): Promise<ServiceSnapshot> {
-    if (this.op) return this.op;
+    if (this.op) {
+      this.deps.log('[process] restart 与进行中的操作合并：等待当前流程结束后再点击可生效');
+      return this.op;
+    }
     this.stopRequested = false; // 新一轮启动流程重置停止标志
     this.conflictAbandoned = null; // 用户显式操作：清除放弃记忆，允许重新探测
     this.conflictAbandonLogged = false;
@@ -747,7 +763,10 @@ export class ServiceManager {
    * 这是用户显式操作：清除端口冲突放弃记忆与令牌重试记录（与 restart 对齐）。
    */
   reconnect(): Promise<ServiceSnapshot> {
-    if (this.op) return this.op;
+    if (this.op) {
+      this.deps.log('[process] reconnect 与进行中的操作合并：等待当前流程结束后再点击可生效');
+      return this.op;
+    }
     this.stopRequested = false; // 新一轮流程重置停止标志
     this.conflictAbandoned = null; // 用户显式操作：清除放弃记忆，允许重新探测
     this.conflictAbandonLogged = false;
@@ -757,30 +776,109 @@ export class ServiceManager {
       this.deps.log(`[process] 手动重连探测 ${this.opts.host}:${this.opts.port} → ${probe}`);
       if (this.stopRequested) return this.getSnapshot();
       if (probe !== 'dsh' && this.child) {
-        // 子进程引用还在 = exit 事件未触发（进程仍存活）：单次探测 down 可能是高负载超时，
-        // 不得据此杀进程。短间隔复探一次；期间若子进程退出（child 被清空）再交由 doStart 重启。
-        this.deps.log(`[process] 手动重连探测为 ${probe} 但自启子进程仍存活，${RECONNECT_RECHECK_DELAY_MS}ms 后复探确认（不杀进程）`);
-        await new Promise((r) => setTimeout(r, RECONNECT_RECHECK_DELAY_MS));
-        if (this.stopRequested) return this.getSnapshot();
-        if (this.child) {
-          const recheck = await this.probeTarget();
-          this.deps.log(`[process] 手动重连复探 ${this.opts.host}:${this.opts.port} → ${recheck}`);
+        if (this.snapshot.state === 'ready') {
+          // 运行期已就绪：单次探测 down 可能是高负载瞬时抖动，不得据此杀进程。
+          // 短间隔复探一次；期间若子进程退出（child 被清空）再交由 doStart 重启。
+          this.deps.log(`[process] 手动重连探测为 ${probe} 但自启子进程仍存活，${RECONNECT_RECHECK_DELAY_MS}ms 后复探确认（不杀进程）`);
+          await new Promise((r) => setTimeout(r, RECONNECT_RECHECK_DELAY_MS));
           if (this.stopRequested) return this.getSnapshot();
-          if (recheck !== 'dsh' && this.child) {
-            this.deps.log(`[process] 复探仍为 ${recheck} 但自启子进程仍存活：保留进程与当前状态，不杀不重启`);
-            return this.getSnapshot();
+          if (this.child) {
+            const recheck = await this.probeTarget();
+            this.deps.log(`[process] 手动重连复探 ${this.opts.host}:${this.opts.port} → ${recheck}`);
+            if (this.stopRequested) return this.getSnapshot();
+            if (recheck !== 'dsh' && this.child) {
+              this.deps.log(`[process] 复探仍为 ${recheck} 但自启子进程仍存活：保留进程与当前状态，不杀不重启`);
+              return this.getSnapshot();
+            }
+            // 复探确认 dsh → 复用该结果；仍非 dsh 说明子进程已退出 → 重新探测后走完整启动流程
+            return recheck === 'dsh' ? this.doStart(0, recheck) : this.doStart();
           }
-          // 复探确认 dsh → 复用该结果；仍非 dsh 说明子进程已退出 → 重新探测后走完整启动流程
-          return recheck === 'dsh' ? this.doStart(0, recheck) : this.doStart();
+          // 复探间隔内子进程已退出（exit 监听已清 child）：重新探测后进入 doStart 重新 spawn
+          return this.doStart();
         }
-        // 复探间隔内子进程已退出（exit 监听已清 child）：重新探测后进入 doStart 重新 spawn
-        return this.doStart();
+        // 仅当子进程确实已成功 spawn 且状态属于启动中/启动超时等可等待情形，才做有界等待；
+        // spawn 类失败（pid 缺失/err.dshNotFound/err.spawnEinval/err.nodeNotFound）不得空等预算，
+        // 直接停止清理后快速重试 doStart（保留错误语义并尽快恢复）。
+        if (!this.canWaitForOwnedChildReady()) {
+          this.deps.log('[process] 手动重连：子进程未成功启动（spawn 类失败），不空等等待预算，直接清理后重启');
+          await this.stopOwned();
+          if (this.stopRequested) return this.getSnapshot();
+          return this.doStart();
+        }
+        // 子进程仍在但尚未就绪（启动中/启动超时 failed 等）：复用该子进程有界轮询等待就绪，
+        // 不再 100ms 单次复探后原地返回（否则冷启动慢会永久卡死）。
+        return this.waitForOwnedChildReady();
       }
       return this.doStart(0, probe);
     })().finally(() => {
       this.op = null;
     });
     return this.op;
+  }
+
+  /**
+   * 自启子进程仍存活但尚未就绪时，手动重连的有界等待：
+   * - 每次探测使用启动阶段宽限超时（默认 8s），间隔 pollMs；
+   * - 等待预算默认 120s（可通过 deps.reconnectWaitTimeoutMs 覆盖）；
+   * - 命中 dsh → 复用该结果进入 doStart 收尾（不重复 spawn）；
+   * - 子进程退出 → 交由 doStart 走完整启动/复用流程；
+   * - 预算耗尽仍未就绪 → 停止旧子进程后 doStart 重启，打破「child 存活 + 永久 down」死锁。
+   */
+  private canWaitForOwnedChildReady(): boolean {
+    if (!this.child || this.child.pid === undefined || this.child.pid === null) return false;
+    const err = this.snapshot.error;
+    return err !== 'err.dshNotFound' && err !== 'err.spawnEinval' && err !== 'err.nodeNotFound';
+  }
+
+  private async waitForOwnedChildReady(): Promise<ServiceSnapshot> {
+    const budgetMs = this.deps.reconnectWaitTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
+    const deadline = Date.now() + budgetMs;
+    let lastResult: ProbeResult = 'down';
+    this.deps.log(`[process] 手动重连：自启子进程仍存活但未就绪，开始有界等待（预算 ${budgetMs}ms，单次探测超时 ${this.startupProbeTimeout()}ms，轮询 ${this.opts.pollMs}ms）`);
+    this.set({ state: 'waiting', error: null });
+    for (;;) {
+      if (this.disposed) return this.getSnapshot();
+      if (this.stopRequested) return this.getSnapshot();
+      if (!this.child) {
+        this.deps.log('[process] 等待就绪期间自启子进程已退出，转入完整启动流程');
+        return this.doStart();
+      }
+      // 预算截止判断放在每次探测之前，避免探测超时额外超出等待预算过多
+      if (Date.now() >= deadline) {
+        this.deps.log(`[process] 自启子进程等待就绪超预算（${budgetMs}ms，最后探测 ${lastResult}）：停止旧子进程并重启`);
+        await this.stopOwned();
+        if (this.disposed) return this.getSnapshot();
+        if (this.stopRequested) return this.getSnapshot();
+        return this.doStart();
+      }
+      lastResult = await this.probeTarget(this.startupProbeTimeout());
+      this.deps.log(`[process] 等待子进程就绪探测 ${this.opts.host}:${this.opts.port} → ${lastResult}`);
+      if (this.disposed) return this.getSnapshot();
+      if (this.stopRequested) return this.getSnapshot();
+      if (lastResult === 'dsh') {
+        return this.doStart(0, lastResult);
+      }
+      if (!this.child) {
+        this.deps.log('[process] 探测期间自启子进程已退出，转入完整启动流程');
+        return this.doStart();
+      }
+      if (Date.now() >= deadline) {
+        this.deps.log(`[process] 自启子进程等待就绪超预算（${budgetMs}ms，最后探测 ${lastResult}）：停止旧子进程并重启`);
+        await this.stopOwned();
+        if (this.disposed) return this.getSnapshot();
+        if (this.stopRequested) return this.getSnapshot();
+        return this.doStart();
+      }
+      await new Promise<void>((resolve) => {
+        this.reconnectWaitResolve = resolve;
+        this.reconnectWaitTimer = setTimeout(() => {
+          this.reconnectWaitTimer = null;
+          this.reconnectWaitResolve = null;
+          resolve();
+        }, this.opts.pollMs);
+        this.reconnectWaitTimer.unref?.();
+      });
+    }
   }
 
   /**
@@ -1462,6 +1560,7 @@ export class ServiceManager {
       // 同等对待：立即置为 failed，避免走「等待超时」路径误导用户。
       if (code === 'EINVAL') {
         spawnFailed = true;
+        if (this.child === child) this.child = null; // spawn 失败：无存活进程，清引用避免重连误入等待
         this.set({
           state: 'failed',
           error: 'err.spawnEinval',
@@ -1469,18 +1568,29 @@ export class ServiceManager {
         });
       } else if (code === 'ENOENT') {
         spawnFailed = true;
+        if (this.child === child) this.child = null; // spawn 失败：无存活进程，清引用避免重连误入等待
         this.set({ state: 'failed', error: 'err.dshNotFound' });
+      } else if (code === 'NODE_NOT_FOUND') {
+        spawnFailed = true;
+        if (this.child === child) this.child = null;
+        this.set({ state: 'failed', error: 'err.nodeNotFound' });
       }
     });
     child.on('exit', () => {
       childExited = true;
       this.handleUnexpectedExit(child);
     });
+    let tokenSeenAt: number | null = null;
     child.stdout?.on('data', (chunk) => {
       const text = chunk.toString();
       this.deps.log(`[stdout] ${text.trimEnd()}`);
       // 新版 dsh 每次启动动态生成进程令牌，启动行形如 "dsh web: http://host:port/?token=XXX"。
       // 解析后用于探测与面板地址：未带令牌访问新版 dsh 首页会收到 401。
+      // 迟到/旧 child 输出不得写入共享 stdout 缓冲或令牌状态（否则旧 token 会污染新 child 解析结果）
+      if (this.stopRequested || this.child !== child) {
+        this.deps.log('[process] 忽略迟到/非当前子进程的 stdout（不解析令牌）');
+        return;
+      }
       // 有界缓冲累计 stdout（行可能跨 chunk），命中即更新令牌并刷新就绪地址。
       if (this.childStdout.length < 4096) {
         this.childStdout += text;
@@ -1489,6 +1599,7 @@ export class ServiceManager {
       const token = extractAuthToken(this.childStdout);
       if (token !== null && token !== this.authToken) {
         this.authToken = token;
+        tokenSeenAt = Date.now();
         this.deps.log('[process] 已捕获 dsh web 访问令牌（新版 dsh 动态生成）');
         // 启动行已打印即已绑定端口，先行落盘可覆盖「捕获后、就绪前宿主又被回收」的窗口；
         // 就绪路径的幂等写为主写入点（两处互不冲突，同值时 save 跳过）
@@ -1532,7 +1643,11 @@ export class ServiceManager {
     // 等待就绪：轮询探测直到 ready / 子进程退出 / 超时
     this.set({ state: 'waiting' });
     const startTimeoutMs = this.deps.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
-    const deadline = Date.now() + startTimeoutMs;
+    const startedAt = Date.now();
+    let deadline = startedAt + startTimeoutMs;
+    // 续期累计总上限：默认 120s → 最多累计 180s；注入更小/更大的 startTimeoutMs 时按比例封顶
+    const renewTotalCapMs = Math.max(startTimeoutMs, Math.min(startTimeoutMs * 2, DEFAULT_START_RENEW_TOTAL_CAP_MS));
+    let timeoutRenewed = false;
     for (;;) {
       if (spawnFailed) return this.getSnapshot(); // 已置为 failed（err.dshNotFound）
       if (this.stopRequested) return this.getSnapshot(); // 等待阶段被叫停（先于 childExited 判定）
@@ -1620,10 +1735,20 @@ export class ServiceManager {
       // 'foreign' 表示子进程没能绑定端口（被占）——继续等待会让用户困惑，
       // 但可能只是服务尚未就绪的瞬间，保守起见继续轮询直到超时。
       if (Date.now() >= deadline) {
+        if (!timeoutRenewed && tokenSeenAt !== null && this.child === child && Date.now() < startedAt + renewTotalCapMs) {
+          // 已捕获 dsh web 启动行（进程已绑定端口/生成令牌）：说明服务仍在启动，续期一次而非误判失败
+          timeoutRenewed = true;
+          deadline = startedAt + renewTotalCapMs;
+          const extraSeconds = Math.max(1, Math.round((deadline - Date.now()) / 1000));
+          this.deps.log(`[process] 启动等待超时但已捕获 dsh web 令牌（进程已绑定端口），续期 ${extraSeconds}s（累计上限 ${Math.round(renewTotalCapMs / 1000)}s）等待就绪`);
+          continue;
+        }
+        const elapsedSeconds = Math.round((Date.now() - startedAt) / 1000);
+        this.deps.log(`[process] 启动超时（实际等待 ${elapsedSeconds}s，上限 ${Math.round((deadline - startedAt) / 1000)}s）：${this.opts.host}:${this.opts.port} 未就绪（最后探测 ${result}），置为 failed`);
         this.set({
           state: 'failed',
           error: 'err.startTimeout',
-          errorVars: { seconds: Math.round(startTimeoutMs / 1000) },
+          errorVars: { seconds: elapsedSeconds },
         });
         return this.getSnapshot();
       }
@@ -1831,10 +1956,11 @@ export class ServiceManager {
    * 以持久化的 lastLaunchToken 复用运行中的实例（多窗口场景优先于共享 Cookie：
    * 每次 exchange 生成新登录 peer，避免后开窗口 mux 409）。
    * 命中 → enterReady(stillOwned, pid) + ensureProxy()，返回 true。
-   * 未命中 / 失效 → 加入 lastTokenTried（防循环）；仅 dsh-unauthenticated 时 forgetLastToken()，
+   * 未命中 / 失效 → 加入 lastTokenTried（防循环）；仅 dsh-unauthenticated（明确拒绝）时 forgetLastToken()，
+   * down/foreign 保留持久化凭据待下次验证。
    *
    * 防死循环两层：
-   * 1) 探测失败即 forgetLastToken()（存储级：下次不再读到同一值）；
+   * 1) 明确失效（dsh-unauthenticated）时 forgetLastToken()（存储级：下次不再读到同一值）；
    * 2) lastTokenTried 会话级 Set（防「存储清除失败 → 同 token 反复自动重试」）。
    */
   private async tryReuseWithLastToken(timeoutMs: number = this.opts.timeoutMs): Promise<boolean> {
@@ -1868,13 +1994,13 @@ export class ServiceManager {
     if (result !== 'dsh') {
       this.lastTokenTried.add(token);
       if (result === 'dsh-unauthenticated') {
-        // dsh 明确拒绝此令牌（401 认证失败），凭据已失效，清除后继续
-        this.deps.log('[process] 最后一次启动令牌已失效（dsh 明确拒绝），清除后继续');
+        // 仅当响应带 dsh 认证标记（明确是 dsh 但拒绝此令牌）才清除；
+        // dsh-unauthenticated 已包含带令牌探测的 401+dsh 标记（令牌错误/过期）。
+        this.deps.log(`[process] 最后一次启动令牌已失效（${result}，dsh 明确拒绝），清除后继续`);
         await this.forgetLastToken();
       } else {
-        // 'down'（超时/网络错误）或 'foreign'（非 dsh 占端口）：
-        // 瞬时失联不销毁持久化凭据——宿主被回收重启的瞬间首探极易超时，
-        // 此时令牌本身大概率仍有效，误删会导致后续重连只能弹窗。
+        // 'down'（超时/网络错误）与 'foreign'（端口上可能是其他服务/瞬时占用，
+        // 不一定是 dsh 对令牌的拒绝）：不销毁持久化凭据，保留待下次验证。
         this.deps.log(`[process] 以令牌探测未确认失效（${result}），保留凭据待下次验证`);
       }
       return false;
@@ -2295,6 +2421,16 @@ export class ServiceManager {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    // 清理手动重连等待中的轮询定时器并唤醒等待循环（循环内 disposed 守卫会立即返回）
+    if (this.reconnectWaitTimer) {
+      clearTimeout(this.reconnectWaitTimer);
+      this.reconnectWaitTimer = null;
+    }
+    if (this.reconnectWaitResolve) {
+      const resolve = this.reconnectWaitResolve;
+      this.reconnectWaitResolve = null;
+      resolve();
+    }
     this.stopLeaseHeartbeat();
     // best effort：清掉本窗口租约，避免管理器销毁后残留（deactivate 已先 releaseOnExit 注销过，幂等）
     const leases = this.deps.usersLeases;

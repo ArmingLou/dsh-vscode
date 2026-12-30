@@ -1,3 +1,26 @@
+## [99.0.17] - 2026-12-30
+
+### 修复（dsh 0.4.0-rc.2 冷启动慢导致超时后无法重连的状态机死锁）
+
+- **现象**：dsh 冷启动耗时可达 48–73s，首次连接在 60s 启动超时后置为 failed（子进程仍存活）；此后在面板点击「重新连接/重试/重启」均无法恢复，永久卡在失败/断开状态。
+- **根因**：
+  1. `reconnect()` 在自启子进程存活时只做两次探测（间隔 100ms），仍非 dsh 就直接返回当前快照，既不等待也不重启，永远到不了 `doStart` 的重新 spawn 分支；
+  2. 启动总超时 60s 小于实测冷启动耗时，且超时判 failed 时子进程未停止，进一步落入上述死锁；
+  3. 启动等待期间即使已从 stdout 捕获 `dsh web:` 启动行（进程已绑定端口），仍会被总超时误判 failed；
+  4. 迟到/旧 child 的 stdout 令牌输出此前仍写入共享缓冲，旧令牌可污染新 child 的令牌解析与持久化存储；
+  5. `tryReuseWithLastToken` 此前对宽泛的 `foreign` 也清除持久化令牌（`foreign` 只表示有 HTTP 响应但非 DSH，可能是其他服务占端口）；
+  6. spawn 失败（ENOENT/EINVAL/NODE_NOT_FOUND）后误留 `child` 引用，点击重连会空等完整等待预算（默认 120s）才重试；
+  7. 并发点击时 `ensureRunning/restart/reconnect` 静默合并进未完成的 `op`，缺少诊断日志。
+- **修复**：
+  - `DEFAULT_START_TIMEOUT_MS` 由 60s 提升至 120s；启动等待超时前若已捕获 `dsh web:` 令牌，自动续期一次（累计总上限 180s，续期与超时日志记录实际等待秒数，`err.startTimeout` 的 `seconds` 反映实际等待而非原始配置值）。
+  - `reconnect()` 区分「已就绪运行期瞬时抖动」（保留原有两次复探不杀不重启语义）与「子进程存活但尚未就绪」（启动中/启动超时 failed）：后者以启动宽限超时（8s）按 `pollMs` 有界轮询等待就绪，预算默认 120s（可注入 `reconnectWaitTimeoutMs`）；命中 dsh 复用同一子进程不重复 spawn；预算耗尽仍 down 则 `stopOwned()` 后重新 `doStart()`，打破死锁。等待循环检查 `disposed`（dispose 清理定时器并立即唤醒返回）、预算截止前置于每次探测之前；spawn 类失败不进入等待，直接清理后快速重试。
+  - spawn 的 `error` 事件（ENOENT / EINVAL / NODE_NOT_FOUND）置失败同时清空 `child` 引用，避免重连误判子进程仍存活。
+  - stdout 令牌回调仅在 `!stopRequested && this.child === child` 时写入共享缓冲并解析令牌，迟到/旧 child 输出不再污染 `authToken`/代理/`lastToken`。
+  - `tryReuseWithLastToken` 仅在 `dsh-unauthenticated`（dsh 明确拒绝令牌）时清除持久化凭据；`down`/`foreign` 保留凭据待下次验证。
+  - `ensureRunning/restart/reconnect` 被合并进进行中的 `op` 时写入诊断日志。
+- **测试**：`test/manager.test.ts` 新增 6 项（并调整 1 项 foreign 凭据保留语义）：冷启动慢等待到 ready 且不重复 spawn；child 存活长期 down 超预算停止旧进程并重启；捕获启动行后续期不误判 failed；续期累计总上限与失败秒数反映实际等待；迟到 stdout 守卫（stopRequested / child 不符，及旧 child 旧令牌→新 child 新令牌不被污染）；lastToken 遇 foreign 保留凭据；spawn ENOENT 后重连不空等预算；等待期间 stop/child 退出/dispose 反例；op 未 settle 合并日志与 settle 后恢复；全量 585 项测试通过。
+- 版本同步 bump 至 99.0.17（`package.json`、`package-lock.json`、`bridge-client/package.json`、`client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.16] - 2026-12-22
 
 ### 新增（可手动选择面板 WebSocket 传输方式）

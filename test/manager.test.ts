@@ -3021,6 +3021,333 @@ test('捕获启动令牌后首次建代理带短宽限：宽限内不启动，�
   h.manager.dispose();
 });
 
+// —— 99.0.17 状态机修复：冷启动慢等待 / 启动超时续期 / 迟到 stdout 守卫 / 令牌失效清除 / 操作合并 ——
+
+test('reconnect()：冷启动慢（启动超时 failed 但 child 仍存活）→ 启动宽限轮询等待到 dsh，不重复 spawn', async () => {
+  const logs: string[] = [];
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 40,
+    reconnectWaitTimeoutMs: 500,
+    log: (l) => logs.push(l),
+  });
+  h.probeQueue = ['down'];
+  const s0 = await h.manager.ensureRunning();
+  assert.equal(s0.state, 'failed');
+  assert.equal(s0.error, 'err.startTimeout');
+  const childBefore = h.child;
+  const spawnBefore = h.spawnCount;
+  const probesBefore = h.probeCount;
+  // 重连：首探 down → 等待期多次 down → 最终 dsh
+  h.probeQueue = ['down', 'down', 'down', 'dsh'];
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready');
+  assert.equal(s.owned, true);
+  assert.equal(h.child, childBefore, '复用存活的同一子进程');
+  assert.equal(childBefore?.killed.length ?? 0, 0, '不得杀仍存活的子进程');
+  assert.equal(h.spawnCount, spawnBefore, '等待期间不得重复 spawn');
+  assert.ok(h.probeTimeouts.slice(probesBefore).includes(8000), '等待期探测应使用启动宽限超时 8000ms');
+  assert.ok(h.states.includes('waiting'), '等待期间进入 waiting 状态');
+  assert.ok(logs.some((l) => l.includes('有界等待')), '应记录有界等待日志');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('reconnect()：child 存活但长期 down 超等待预算 → 停止旧子进程并重启成功', async () => {
+  const logs: string[] = [];
+  let h = null as unknown as Harness;
+  h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 30,
+    reconnectWaitTimeoutMs: 40,
+    log: (l) => logs.push(l),
+    probeService: async () => (h.spawnCount >= 2 ? 'dsh' : 'down'),
+  });
+  const s0 = await h.manager.ensureRunning();
+  assert.equal(s0.state, 'failed');
+  assert.equal(s0.error, 'err.startTimeout');
+  const oldChild = h.child;
+  assert.equal(h.spawnCount, 1);
+  assert.ok(oldChild);
+  const s = await h.manager.reconnect();
+  assert.equal(s.state, 'ready');
+  assert.equal(s.owned, true);
+  assert.equal(h.spawnCount, 2, '超预算后应停止旧 child 并重新 spawn');
+  assert.notEqual(h.child, oldChild, '应替换为新子进程');
+  assert.ok((oldChild?.killed.length ?? 0) > 0, '旧 child 应被 stopOwned 停止');
+  assert.ok(logs.some((l) => l.includes('超预算')), '应记录超预算重启日志');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('启动超时续期：已捕获 dsh web 启动行后不被原超时误判 failed', async () => {
+  const logs: string[] = [];
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 100,
+    log: (l) => logs.push(l),
+    probeService: async () => 'down',
+  });
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 300;
+  while (h.spawnCount === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(h.spawnCount, 1);
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-RENEW\n');
+  await new Promise((r) => setTimeout(r, 130));
+  const mid = h.manager.getSnapshot();
+  assert.equal(mid.state, 'waiting', '捕获启动行后应续期等待，不得在原超时点判 failed');
+  assert.equal(mid.error, null);
+  assert.ok(!h.states.includes('failed'), '续期窗口内不得出现 failed');
+  assert.ok(logs.some((l) => l.includes('续期')), '应记录续期日志');
+  await h.manager.stop();
+  await p;
+  h.manager.dispose();
+});
+
+test('迟到 stdout 守卫：stopRequested 或 child 不符时不写 authToken/lastToken', async () => {
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 5000,
+    probeService: async () => 'down',
+  });
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 300;
+  while (h.spawnCount === 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  const oldChild = h.child!;
+  await h.manager.stop();
+  await p;
+  oldChild.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-LATE-STOP\n');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, 'stop 后迟到 stdout 不得写 lastToken');
+  // child 不符：重新启动出新 child 后，旧 child 的迟到输出同样不得写 lastToken
+  const p2 = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 300;
+  while (h.spawnCount < 2 && Date.now() < spawnDeadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  const newChild = h.child!;
+  assert.equal(h.spawnCount, 2);
+  assert.notEqual(newChild, oldChild);
+  oldChild.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-LATE-OLD\n');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, '旧 child 迟到输出不得写 lastToken');
+  assert.equal(h.manager.getSnapshot().state, 'waiting');
+  await h.manager.stop();
+  await p2;
+  h.manager.dispose();
+});
+
+test('lastToken 探测返回 foreign → 不视为明确失效，保留凭据待下次验证', async () => {
+  const h = makeHarness();
+  h.tokenJar.set('127.0.0.1:3080', 'stale-token');
+  // 首探 dsh-unauthenticated → lastToken 探测 foreign（端口上可能是其他服务，非 dsh 明确拒绝）
+  h.probeQueue = ['dsh-unauthenticated', 'foreign', 'foreign'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed');
+  assert.equal(h.tokenJar.get('127.0.0.1:3080'), 'stale-token', 'foreign 不得清除 lastToken 凭据');
+  h.manager.dispose();
+});
+
+test('旧 child 迟到旧 token 后再由新 child 输出新 token → authToken/proxy/tokenJar 均为新令牌', async () => {
+  let h = null as unknown as Harness;
+  let ready = false;
+  const logs: string[] = [];
+  h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 20,
+    reconnectWaitTimeoutMs: 20,
+    proxyFirstExchangeGraceMs: 0,
+    log: (l) => logs.push(l),
+    probeService: async () => (ready ? 'dsh' : 'down'),
+  });
+  const s0 = await h.manager.ensureRunning();
+  assert.equal(s0.state, 'failed');
+  assert.equal(s0.error, 'err.startTimeout');
+  const oldChild = h.child!;
+  const p = h.manager.reconnect();
+  const spawnDeadline = Date.now() + 1000;
+  while (h.spawnCount < 2 && Date.now() < spawnDeadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(h.spawnCount, 2, '应停止旧 child 并 spawn 新 child');
+  const newChild = h.child!;
+  assert.notEqual(newChild, oldChild);
+  // 旧 child 先迟到输出旧 token，随后新 child 输出新 token
+  oldChild.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-LATE-OLD\n');
+  await new Promise((r) => setTimeout(r, 5));
+  newChild.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-NEW\n');
+  ready = true;
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  const lastProxy = h.proxyCreations[h.proxyCreations.length - 1];
+  assert.equal(lastProxy?.token, 'TOK-NEW', '代理应使用当前 child 的新令牌');
+  assert.equal(h.tokenJar.get('127.0.0.1:3080'), 'TOK-NEW', 'lastToken 应为新令牌');
+  assert.ok(s.url?.includes('token=TOK-NEW'), '快照 URL 应携带新令牌');
+  assert.ok(logs.some((l) => l.includes('忽略迟到')), '应记录忽略迟到 stdout 日志');
+  h.manager.dispose();
+});
+
+test('reconnect()：spawn ENOENT failed 后不空等等待预算，快速重试并成功', async () => {
+  let h = null as unknown as Harness;
+  const logs: string[] = [];
+  h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 2000,
+    reconnectWaitTimeoutMs: 5000,
+    log: (l) => logs.push(l),
+    probeService: async () => (h.spawnCount >= 2 ? 'dsh' : 'down'),
+  });
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 300;
+  while (h.spawnCount < 1 && Date.now() < spawnDeadline) {
+    await new Promise((r) => setTimeout(r, 1));
+  }
+  const firstChild = h.child!;
+  const err = Object.assign(new Error('spawn dsh ENOENT'), { code: 'ENOENT' });
+  for (const cb of firstChild.errorCbs) cb(err);
+  const s0 = await p;
+  assert.equal(s0.state, 'failed');
+  assert.equal(s0.error, 'err.dshNotFound');
+  const t0 = Date.now();
+  const s = await h.manager.reconnect();
+  const elapsed = Date.now() - t0;
+  assert.equal(s.state, 'ready');
+  assert.equal(h.spawnCount, 2, 'spawn 失败后重连应快速重新 spawn');
+  assert.ok(elapsed < 1500, `spawn 类失败不得空等 5000ms 等待预算（实际 ${elapsed}ms）`);
+  assert.ok(!logs.some((l) => l.includes('有界等待')), '不应进入有界等待');
+  h.manager.dispose();
+});
+
+test('reconnect() 有界等待期间 stop：立即中止等待且不重新 spawn', async () => {
+  const logs: string[] = [];
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 20,
+    reconnectWaitTimeoutMs: 5000,
+    log: (l) => logs.push(l),
+    probeService: async () => 'down',
+  });
+  const s0 = await h.manager.ensureRunning();
+  assert.equal(s0.state, 'failed');
+  const childBefore = h.child!;
+  const spawnBefore = h.spawnCount;
+  const p = h.manager.reconnect();
+  const deadline = Date.now() + 300;
+  while (h.manager.getSnapshot().state !== 'waiting' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(h.manager.getSnapshot().state, 'waiting');
+  const t0 = Date.now();
+  await h.manager.stop();
+  const s = await p;
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 500, `stop 后应立即结束等待（实际 ${elapsed}ms）`);
+  assert.equal(h.spawnCount, spawnBefore, 'stop 后不得重新 spawn');
+  assert.notEqual(s.state, 'ready');
+  assert.equal(h.manager.getSnapshot().state, 'idle');
+  assert.ok(childBefore.killed.length > 0);
+  h.manager.dispose();
+});
+
+test('reconnect() 有界等待期间子进程退出：转入 doStart 重新 spawn 并恢复', async () => {
+  let h = null as unknown as Harness;
+  const logs: string[] = [];
+  h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 20,
+    reconnectWaitTimeoutMs: 5000,
+    log: (l) => logs.push(l),
+    probeService: async () => (h.spawnCount >= 2 ? 'dsh' : 'down'),
+  });
+  const s0 = await h.manager.ensureRunning();
+  assert.equal(s0.state, 'failed');
+  const oldChild = h.child!;
+  const p = h.manager.reconnect();
+  const deadline = Date.now() + 300;
+  while (h.manager.getSnapshot().state !== 'waiting' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(h.manager.getSnapshot().state, 'waiting');
+  oldChild.emitExit(1);
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  assert.equal(h.spawnCount, 2, '退出后应重新 spawn');
+  assert.ok(logs.some((l) => l.includes('已退出，转入完整启动流程')));
+  h.manager.dispose();
+});
+
+test('reconnect() 有界等待期间 dispose：立即结束等待且不再重启子进程', async () => {
+  const logs: string[] = [];
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 20,
+    reconnectWaitTimeoutMs: 5000,
+    log: (l) => logs.push(l),
+    probeService: async () => 'down',
+  });
+  const s0 = await h.manager.ensureRunning();
+  assert.equal(s0.state, 'failed');
+  const spawnBefore = h.spawnCount;
+  const p = h.manager.reconnect();
+  const deadline = Date.now() + 300;
+  while (h.manager.getSnapshot().state !== 'waiting' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.equal(h.manager.getSnapshot().state, 'waiting');
+  const t0 = Date.now();
+  h.manager.dispose();
+  const s = await p;
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 500, `dispose 后应立即结束等待（实际 ${elapsed}ms）`);
+  assert.equal(h.spawnCount, spawnBefore, 'dispose 后不得再 spawn 新子进程');
+  assert.equal(s.state, 'waiting', '保留 dispose 时的快照状态');
+});
+
+test('启动超时续期：累计总上限封顶，失败秒数反映实际等待', async () => {
+  const logs: string[] = [];
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 400,
+    log: (l) => logs.push(l),
+    probeService: async () => 'down',
+  });
+  const t0 = Date.now();
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 300;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-CAP\n');
+  const s = await p;
+  const elapsed = Date.now() - t0;
+  assert.equal(s.state, 'failed');
+  assert.equal(s.error, 'err.startTimeout');
+  assert.equal(s.errorVars?.seconds, 1, '错误秒数应为实际等待秒数（约 0.8s→1），而非原始 startTimeoutMs（0.4s→0）');
+  assert.ok(elapsed >= 700 && elapsed < 1500, `续期一次后累计封顶约 800ms（实际 ${elapsed}ms）`);
+  assert.ok(logs.some((l) => l.includes('续期')), '应记录续期日志');
+  assert.ok(logs.some((l) => l.includes('累计上限')), '续期日志应体现累计总上限');
+  h.manager.dispose();
+});
+
+test('op 未 settle 时 restart/reconnect 被合并并记录日志，settle 后可恢复成功', async () => {
+  const logs: string[] = [];
+  const h = makeHarness({ pollMs: 5 }, {
+    startTimeoutMs: 80,
+    log: (l) => logs.push(l),
+  });
+  h.probeQueue = ['down'];
+  const p1 = h.manager.ensureRunning();
+  const p2 = h.manager.restart();
+  const p3 = h.manager.reconnect();
+  assert.equal(p2, p1, 'restart 应合并到进行中的 op');
+  assert.equal(p3, p1, 'reconnect 应合并到进行中的 op');
+  assert.ok(logs.some((l) => l.includes('restart 与进行中的操作合并')), '应记录 restart 被合并日志');
+  assert.ok(logs.some((l) => l.includes('reconnect 与进行中的操作合并')), '应记录 reconnect 被合并日志');
+  const s1 = await p2;
+  assert.equal(s1.state, 'failed');
+  assert.equal(s1.error, 'err.startTimeout');
+  h.probeQueue = ['down', 'dsh'];
+  const s2 = await h.manager.restart();
+  assert.equal(s2.state, 'ready', 'op settle 后再次 restart 应能恢复成功');
+  assert.equal(h.spawnCount, 2);
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
 // —— 共享文件租约（99.0.10）：不依赖 globalState 跨窗口共享、也不依赖 process.pid 作窗口身份 ——
 // 每个窗口一个 <selfId>.json，心跳续期；计数按 selfId 排除自己、按心跳 TTL 清理崩溃残留。
 

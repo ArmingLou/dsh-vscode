@@ -64,7 +64,7 @@ function isRootLocation(location: string | null, baseUrl: string): boolean {
  * - 200 且首页含 DSH 标记 → 'dsh'
  * - 无令牌收到 401 且响应体含 dsh 认证提示 → 'dsh-unauthenticated'（占用者疑似 dsh，
  *   上层可据此尝试 Cookie/外部令牌复用或引导用户配置 dsh.externalToken）
- * - 其余有 HTTP 响但不是 DSH（含带令牌的 401，即令牌错误/过期）→ 'foreign'（端口被其他程序占用）
+ * - 其余有 HTTP 响但不是 DSH（含 401 但响应体无 dsh 认证标记、非 2xx、或 200 无 DSH 标记）→ 'foreign'（端口被其他程序占用）
  * - 连接失败/超时/拒绝 → 'down'（视为未运行）
  *
  * @param token  新版 dsh 的进程访问令牌（由启动输出 "dsh web: ...?token=XXX" 解析；
