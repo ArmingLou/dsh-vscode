@@ -148,3 +148,49 @@ test('桥接版本与插件版本统一（一同随包发布），且卸载钩�
   // ④ 构建产物应包含卸载脚本（build.mjs 在两种模式下都会构建 out/uninstall.js）
   assert.ok(existsSync(join(__dirname, '..', 'uninstall.js')), '构建产物应包含 out/uninstall.js');
 });
+
+test('99.0.18 代理重试/探针退避设置项：schema 默认值、约束与中英文描述齐全', () => {
+  const p = pkg();
+  const props = p.contributes.configuration.properties;
+  const nls = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.nls.json'), 'utf8'));
+  const nlsZh = JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.nls.zh-cn.json'), 'utf8'));
+  const expected: Array<[string, string, number, number, number]> = [
+    ['proxyReadyTimeoutMs', 'dsh.proxyReadyTimeoutMs', 60000, 1, 3600000],
+    ['proxyRetryBaseDelayMs', 'dsh.proxyRetryBaseDelayMs', 250, 1, 600000],
+    ['proxyRetryMaxDelayMs', 'dsh.proxyRetryMaxDelayMs', 4000, 1, 600000],
+    ['proxyRetryJitterRatio', 'dsh.proxyRetryJitterRatio', 0.2, 0, 1],
+    ['proxyRetryMinWakeDelayMs', 'dsh.proxyRetryMinWakeDelayMs', 250, 0, 600000],
+    ['proxyExchangeTimeoutMs', 'dsh.proxyExchangeTimeoutMs', 5000, 1, 600000],
+    ['probeBackoffMaxMs', 'dsh.probeBackoffMaxMs', 2000, 1, 600000],
+  ];
+  for (const [suffix, fullKey, def, min, max] of expected) {
+    const prop = props[fullKey];
+    assert.ok(prop, `存在设置 ${fullKey}`);
+    assert.equal(prop.type, 'number', `${fullKey} 类型 number`);
+    assert.equal(prop.default, def, `${fullKey} 默认值`);
+    assert.equal(prop.minimum, min, `${fullKey} 最小值`);
+    assert.equal(prop.maximum, max, `${fullKey} 最大值`);
+    assert.equal(prop.markdownDescription, `%dsh.config.${suffix}%`, `${fullKey} 描述走本地化键`);
+    assert.ok(nls[`dsh.config.${suffix}`], `package.nls.json 存在 dsh.config.${suffix}`);
+    assert.ok(nlsZh[`dsh.config.${suffix}`], `package.nls.zh-cn.json 存在 dsh.config.${suffix}`);
+  }
+  // 毫秒项中英文描述需明确整数/minimum 1（minWake 允许 0）/最大上限
+  const msKeys: Array<[string, number]> = [
+    ['proxyReadyTimeoutMs', 1],
+    ['proxyRetryBaseDelayMs', 1],
+    ['proxyRetryMaxDelayMs', 1],
+    ['proxyRetryMinWakeDelayMs', 0],
+    ['proxyExchangeTimeoutMs', 1],
+    ['probeBackoffMaxMs', 1],
+  ];
+  for (const [suffix, min] of msKeys) {
+    const en = nls[`dsh.config.${suffix}`] as string;
+    const zh = nlsZh[`dsh.config.${suffix}`] as string;
+    assert.ok(en.includes('integer'), `${suffix} 英文描述应说明整数`);
+    assert.ok(en.includes(`minimum ${min}`), `${suffix} 英文描述应说明 minimum ${min}`);
+    assert.ok(en.includes('maximum'), `${suffix} 英文描述应说明最大上限`);
+    assert.ok(zh.includes('整数'), `${suffix} 中文描述应说明整数`);
+    assert.ok(zh.includes(`最小 ${min}`), `${suffix} 中文描述应说明最小 ${min}`);
+    assert.ok(zh.includes('最大'), `${suffix} 中文描述应说明最大上限`);
+  }
+});

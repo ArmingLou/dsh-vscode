@@ -31,6 +31,7 @@ const messages = {
     'err.startCrashed': 'The DSH service exited unexpectedly. See the DSH log for details.',
     'err.notRunning': 'DSH service is not running and auto-start is disabled.',
     'err.loadFailed': 'Unable to load the DSH page.',
+    'err.proxyFailed': 'Panel proxy failed to connect within {seconds}s. See the DSH log for details.',
     // 状态栏
     'status.running': 'DSH: Running',
     'status.starting': 'DSH: Starting',
@@ -132,6 +133,7 @@ const messages = {
     'err.startCrashed': 'DSH 服务异常退出，详见 DSH 日志。',
     'err.notRunning': 'DSH 服务未运行，且已关闭自动启动。',
     'err.loadFailed': '无法加载 DSH 页面。',
+    'err.proxyFailed': '面板代理在 {seconds} 秒内未能建立连接，详见 DSH 日志。',
     'status.running': 'DSH: 运行中',
     'status.starting': 'DSH: 启动中',
     'status.failed': 'DSH: 失败',

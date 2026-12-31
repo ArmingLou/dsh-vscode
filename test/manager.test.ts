@@ -5,6 +5,12 @@ import {
   ServiceManager,
   isNoOpenStderr,
   extractAuthToken,
+  normalizePositiveMsOption,
+  normalizeNonNegativeMsOption,
+  normalizeJitterRatioOption,
+  computeProxyRetryDelayMs,
+  computeProxyRetryMinWakeDelayMs,
+  computeStartupProbePollDelay,
   type ManagerDeps,
   type PortConflictDecision,
   type SharedStopAskInfo,
@@ -3351,7 +3357,7 @@ test('op 未 settle 时 restart/reconnect 被合并并记录日志，settle 后�
 // —— 共享文件租约（99.0.10）：不依赖 globalState 跨窗口共享、也不依赖 process.pid 作窗口身份 ——
 // 每个窗口一个 <selfId>.json，心跳续期；计数按 selfId 排除自己、按心跳 TTL 清理崩溃残留。
 
-import { mkdtemp, mkdir, writeFile, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FileUsersLeaseStore } from '../src/service/users-leases';
@@ -3575,4 +3581,853 @@ test('租约：旧版无 authority 的租约不参与当前 authority 计数（�
   await h.manager.stop();
   h.manager.dispose();
   await rm(dir, { recursive: true, force: true });
+});
+
+// —— T-C：代理持续指数退避重试/窗口 deadline/事件唤醒/探针退避/stop 取消/Cookie 回落/超时透传 ——
+
+function fakeProxyResult(h: Harness, opts: { initialCookie?: string; token: string }) {
+  return {
+    url: `http://127.0.0.1:${59100 + h.proxyCreations.length}/`,
+    sessionCookie: opts.initialCookie ?? (opts.token ? `session-${opts.token}` : null),
+    start: async () => { h.proxyStarts += 1; },
+    stop: async () => { h.proxyStops += 1; },
+    setToken: async () => {},
+  };
+}
+
+test('T-C ensureProxy：超过 3 次失败仍持续指数退避重试，窗口内就绪并透传 exchangeTimeoutMs', async () => {
+  const logs: string[] = [];
+  const exchangeTimeouts: (number | undefined)[] = [];
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 2000,
+      proxyRetryBaseDelayMs: 10,
+      proxyRetryMaxDelayMs: 40,
+      proxyRetryJitterRatio: 0,
+      proxyExchangeTimeoutMs: 1234,
+    },
+    {
+      log: (l) => logs.push(l),
+      proxyFactory: (opts) => {
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        exchangeTimeouts.push(opts.exchangeTimeoutMs);
+        if (attempts <= 5) throw new Error('token exchange failed (status 401)');
+        return fakeProxyResult(h, opts);
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.equal(attempts, 6, '应持续重试直到第 6 次成功（突破旧 3 次上限）');
+  assert.ok(s.embedUrl !== null, '成功后应挂上代理 embedUrl');
+  assert.ok(exchangeTimeouts.every((v) => v === 1234), '每次创建都应透传配置的 exchangeTimeoutMs');
+  assert.ok(logs.some((l) => l.includes('第 5 次')) && logs.some((l) => l.includes('第 6 次')));
+  assert.deepEqual(h.manager.getProxyRetryDiagnostics(), { attempts: 0, lastError: null }, '成功后重置退避与最近错误');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C ensureProxy：退避时序指数增长且抖动可配置为 0（确定性）', async () => {
+  const times: number[] = [];
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 1500,
+      proxyRetryBaseDelayMs: 40,
+      proxyRetryMaxDelayMs: 200,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      proxyFactory: (opts) => {
+        times.push(Date.now());
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        if (attempts <= 4) throw new Error('token exchange failed (timeout)');
+        return fakeProxyResult(h, opts);
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.equal(attempts, 5);
+  const gaps = times.slice(1).map((t, i) => t - times[i]);
+  assert.ok(gaps[0] >= 30 && gaps[0] < 120, `第 1 次间隔应约 40ms，实际 ${gaps[0]}`);
+  assert.ok(gaps[1] >= 65, `第 2 次间隔应约 80ms，实际 ${gaps[1]}`);
+  assert.ok(gaps[2] >= 125, `第 3 次间隔应约 160ms，实际 ${gaps[2]}`);
+  assert.ok(gaps[2] > gaps[0], '退避间隔应随尝试次数增长');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C ensureProxy：deadline 到期后停止重试，置可重试失败且不登记，只记录一次截止日志', async () => {
+  const logs: string[] = [];
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 120,
+      proxyRetryBaseDelayMs: 15,
+      proxyRetryMaxDelayMs: 30,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      log: (l) => logs.push(l),
+      startTimeoutMs: 5000,
+      proxyFactory: (opts) => {
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        throw new Error('token exchange failed (status 401): unauthorized');
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const startedAt = Date.now();
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'failed', '代理连接窗口截止属于失败路径，不得继续 ready');
+  assert.equal(s.error, 'err.proxyFailed');
+  assert.equal(s.embedUrl, null);
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '失败路径不得登记使用者');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '失败路径不得发布 owner pid');
+  assert.ok(Date.now() - startedAt < 1200, '应在窗口截止后及时停止而非长时间空等');
+  assert.ok(attempts >= 2, '窗口内应有多次重试');
+  assert.equal(logs.filter((l) => l.includes('重试截止') && l.includes('可重试')).length, 1, '截止与可重试日志只记录一次');
+  const diagAfterDeadline = h.manager.getProxyRetryDiagnostics();
+  assert.equal(diagAfterDeadline.attempts, attempts);
+  assert.match(diagAfterDeadline.lastError ?? '', /unauthorized/);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(attempts, diagAfterDeadline.attempts, 'deadline 后不得继续重试');
+  h.manager.dispose();
+});
+
+test('T-C 探针启动期退避：启动期探测间隔指数增长而非固定 pollMs 高频', async () => {
+  const times: number[] = [];
+  const h = makeHarness(
+    { pollMs: 200, probeBackoffMaxMs: 800 },
+    {
+      startTimeoutMs: 4000,
+      probeService: async () => {
+        times.push(Date.now());
+        return times.length <= 4 ? 'down' : 'dsh';
+      },
+    },
+  );
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.ok(times.length >= 5);
+  const gaps = times.slice(2).map((t, i) => t - times[i + 1]);
+  assert.ok(gaps[0] >= 150 && gaps[0] < 400, `首轮等待应约 200ms，实际 ${gaps[0]}`);
+  assert.ok(gaps[1] >= 300, `第二轮等待应退避到约 400ms，实际 ${gaps[1]}`);
+  assert.ok(gaps[2] >= 600, `第三轮等待应退避到约 800ms，实际 ${gaps[2]}`);
+  assert.ok(gaps[2] > gaps[0] * 2, '启动期探测间隔应指数增长而非固定高频');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C 探针 dsh-unauthenticated/dsh 事件唤醒 ensureProxy 接管退避重试', async () => {
+  const logs: string[] = [];
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      timeoutMs: 100, pollMs: 30,
+      proxyReadyTimeoutMs: 1000,
+      proxyRetryBaseDelayMs: 10,
+      proxyRetryMaxDelayMs: 20,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      log: (l) => logs.push(l),
+      startTimeoutMs: 3000,
+      proxyFirstExchangeGraceMs: 5,
+      proxyFactory: (opts) => {
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        if (attempts === 1) throw new Error('token exchange failed (timeout)');
+        return fakeProxyResult(h, opts);
+      },
+    },
+  );
+  h.probeQueue = ['down'];
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-WAKE\n');
+  const firstFailDeadline = Date.now() + 500;
+  while (attempts < 1 && Date.now() < firstFailDeadline) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(attempts, 1, '宽限后应先做一次有界首试');
+  h.probeQueue = ['dsh']; // 探针就绪事件唤醒 ensureProxy
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  assert.ok(attempts >= 2, '探针就绪应触发代理重试');
+  assert.ok(s.embedUrl !== null, '探针就绪后代理应成功挂起');
+  assert.ok(logs.some((l) => l.includes('探针尚未显示 DSH 就绪')), '首试失败应记录等待探针就绪');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C stop() 取消 pending 退避 timer：停止后代理不再复活', async () => {
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 1000,
+      proxyRetryBaseDelayMs: 30,
+      proxyRetryMaxDelayMs: 60,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      startTimeoutMs: 5000,
+      proxyFactory: (opts) => {
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        throw new Error('token exchange failed (network)');
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 1000;
+  while (attempts < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(attempts >= 1);
+  await h.manager.stop();
+  const countAtStop = attempts;
+  const s = await p;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(attempts, countAtStop, 'stop 后 pending timer 必须取消，不得复活代理');
+  assert.equal(h.manager.getSnapshot().state, 'idle', 'stop 取消重试后最终必须为 idle');
+  assert.equal(s.state, 'idle');
+  assert.equal(h.manager.getSnapshot().embedUrl, null);
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '取消路径不得重新登记使用者');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '取消路径不得发布 owner pid');
+  assert.equal(h.tokenJar.has('127.0.0.1:3080'), false, '取消路径不得 rememberLastToken');
+  h.manager.dispose();
+});
+
+test('T-C ensureProxy single-flight：探针事件与等待循环并发触发只创建并启动一个代理', async () => {
+  let releaseGate: () => void = () => {};
+  const gate = new Promise<void>((r) => { releaseGate = r; });
+  let creations = 0;
+  const h = makeHarness(
+    { timeoutMs: 100, pollMs: 5 },
+    {
+      startTimeoutMs: 2000,
+      proxyFirstExchangeGraceMs: 60,
+      proxyFactory: (opts) => {
+        creations += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        return {
+          url: 'http://127.0.0.1:59999/',
+          sessionCookie: 'session-TOK',
+          start: async () => {
+            h.proxyStarts += 1;
+            await gate;
+          },
+          stop: async () => { h.proxyStops += 1; },
+          setToken: async () => {},
+        };
+      },
+    },
+  );
+  h.probeQueue = ['down', 'dsh'];
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-SF\n');
+  const deadline = Date.now() + 1000;
+  while (creations < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(creations, 1);
+  // 等待片刻让等待循环/事件通知多次触发 ensureProxy 后仍复用同一 in-flight
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(creations, 1, 'single-flight 下并发调用不得重复创建代理');
+  releaseGate();
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  const embedDeadline = Date.now() + 1000;
+  while (h.manager.getSnapshot().embedUrl === null && Date.now() < embedDeadline) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(creations, 1, '并发触发后仍只创建一次代理');
+  assert.equal(h.proxyStarts, 1, '代理 start() 只应执行一次');
+  assert.ok(h.manager.getSnapshot().embedUrl !== null, '代理完成后应刷新 embedUrl');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C 持久化 Cookie 复用快路径：真实 start 语义（轻量校验后预置 Cookie 启动成功）', async () => {
+  const logs: string[] = [];
+  const cookie = 'dsh-auth-test=PERSISTED-SESSION';
+  let cookieProbes = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 1000,
+      proxyRetryBaseDelayMs: 5,
+      proxyRetryMaxDelayMs: 10,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      log: (l) => logs.push(l),
+      startTimeoutMs: 5000,
+      probeService: async (_host, _port, _timeout, token, probeCookie) => {
+        if (token === 'TOK') return 'dsh';
+        if (probeCookie === cookie) { cookieProbes += 1; return 'dsh'; }
+        return 'down';
+      },
+      proxyFactory: (opts) => {
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        // 真实 DshProxy.start(initialCookie) 只跳过 exchange 直接成功，不会抛 401
+        if (h.proxyCreations.length <= 2) throw new Error('token exchange failed (status 401)');
+        return fakeProxyResult(h, opts);
+      },
+    },
+  );
+  h.cookieJar.set('127.0.0.1:3080', cookie);
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  const creations = h.proxyCreations;
+  assert.equal(creations.length, 3, '前 2 次 exchange 失败 → 校验持久化 Cookie 后第 3 次以 initialCookie 启动成功');
+  assert.equal(creations[0].initialCookie, undefined);
+  assert.equal(creations[1].initialCookie, undefined);
+  assert.equal(creations[2].initialCookie, cookie, '校验通过后应带持久化 Cookie 快路径启动');
+  assert.equal(creations[2].token, 'TOK', '保留新令牌身份语义，不改回无令牌复用');
+  assert.equal(cookieProbes, 1, '使用前应对持久化 Cookie 做一次轻量探测校验');
+  assert.ok(logs.some((l) => l.includes('校验有效')));
+  assert.ok(s.embedUrl !== null);
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C 持久化 Cookie 失效：校验 dsh-unauthenticated → 清除存储并回落令牌 exchange', async () => {
+  const logs: string[] = [];
+  const cookie = 'dsh-auth-test=STALE-SESSION';
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 1000,
+      proxyRetryBaseDelayMs: 5,
+      proxyRetryMaxDelayMs: 10,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      log: (l) => logs.push(l),
+      startTimeoutMs: 5000,
+      probeService: async (_host, _port, _timeout, token, probeCookie) => {
+        if (token === 'TOK') return 'dsh';
+        if (probeCookie === cookie) return 'dsh-unauthenticated';
+        return 'down';
+      },
+      proxyFactory: (opts) => {
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        if (h.proxyCreations.length <= 2) throw new Error('token exchange failed (status 401)');
+        return fakeProxyResult(h, opts);
+      },
+    },
+  );
+  h.cookieJar.set('127.0.0.1:3080', cookie);
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  const creations = h.proxyCreations;
+  assert.equal(creations.length, 3);
+  assert.equal(creations[2].initialCookie, undefined, '失效 Cookie 不得用于快路径启动，应回落令牌 exchange');
+  assert.notEqual(h.cookieJar.get('127.0.0.1:3080'), cookie, '失效的持久化 Cookie 应清除/不再保留');
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'session-TOK', '新 exchange 成功的会话应重新持久化');
+  assert.ok(logs.some((l) => l.includes('校验失效')));
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C retry 等待中子进程退出：最终 failed、不重新登记/发布 pid 且不复活代理', async () => {
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      pollMs: 5,
+      proxyReadyTimeoutMs: 1000,
+      proxyRetryBaseDelayMs: 30,
+      proxyRetryMaxDelayMs: 60,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      startTimeoutMs: 5000,
+      proxyFirstExchangeGraceMs: 0,
+      probeService: async (_host, _port, _timeout, token) => (
+        h.spawnCount > 0 && token === 'TOK-EXIT' ? 'dsh' : 'down'
+      ),
+      proxyFactory: (opts) => {
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        throw new Error('token exchange failed (network)');
+      },
+    },
+  );
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-EXIT\n');
+  const retryDeadline = Date.now() + 1000;
+  while (attempts < 2 && Date.now() < retryDeadline) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(attempts >= 2, '应已进入重试等待');
+  await new Promise((r) => setTimeout(r, 10));
+  h.child?.emitExit(1);
+  const s = await p;
+  const countAfterExit = attempts;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(attempts, countAfterExit, '子进程退出后不得继续重试复活代理');
+  assert.equal(s.state, 'failed', '子进程在代理重试等待中退出最终必须 failed，不得 ready');
+  assert.notEqual(s.state, 'ready');
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '退出取消路径不得登记使用者');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '退出取消路径不得发布 owner pid');
+  assert.equal(h.manager.getSnapshot().embedUrl, null);
+  h.manager.dispose();
+});
+
+test('T-C retry 等待中 dispose()：最终 failed/idle、不重新登记且停止重试', async () => {
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 1000,
+      proxyRetryBaseDelayMs: 30,
+      proxyRetryMaxDelayMs: 60,
+      proxyRetryJitterRatio: 0,
+    },
+    {
+      startTimeoutMs: 5000,
+      proxyFactory: (opts) => {
+        attempts += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        throw new Error('token exchange failed (network)');
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 1000;
+  while (attempts < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(attempts >= 1);
+  await new Promise((r) => setTimeout(r, 10));
+  h.manager.dispose();
+  const s = await p;
+  const countAtDispose = attempts;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(attempts, countAtDispose, 'dispose 后不得继续重试');
+  assert.ok(s.state === 'failed' || s.state === 'idle', `dispose 后应结束等待为 failed/idle，实际 ${s.state}`);
+  assert.equal(s.state, 'failed');
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, 'dispose 路径不得登记使用者');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, 'dispose 路径不得发布 owner pid');
+});
+
+test('T-C 代理 Cookie 刷新回调：转发 401 刷新后管理器重新持久化、去重且 stop 后过期回调忽略', async () => {
+  let onRefreshed: ((cookie: string) => void | Promise<void>) | undefined;
+  let saves = 0;
+  const savesList: string[] = [];
+  const h = makeHarness(
+    { externalToken: 'TOK', timeoutMs: 100, pollMs: 5 },
+    {
+      startTimeoutMs: 5000,
+      cookieStore: {
+        load: () => h.cookieJar.get('127.0.0.1:3080') ?? null,
+        save: async (_host, _port, cookie) => { saves += 1; savesList.push(cookie); h.cookieJar.set('127.0.0.1:3080', cookie); },
+        clear: () => { h.cookieJar.delete('127.0.0.1:3080'); },
+      },
+      proxyFactory: (opts) => {
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        onRefreshed = opts.onCookieRefreshed;
+        return fakeProxyResult(h, opts);
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const s = await h.manager.ensureRunning();
+  assert.equal(s.state, 'ready');
+  assert.ok(onRefreshed, '管理器必须向代理传入 Cookie 刷新回调');
+  const creationsBefore = h.proxyCreations.length;
+  onRefreshed!('dsh-auth-test=REFRESHED-1');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'dsh-auth-test=REFRESHED-1', '刷新后的 Cookie 应重新持久化');
+  assert.equal(savesList.filter((c) => c === 'dsh-auth-test=REFRESHED-1').length, 1);
+  onRefreshed!('dsh-auth-test=REFRESHED-1');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(savesList.filter((c) => c === 'dsh-auth-test=REFRESHED-1').length, 1, '同值重复回调应去重防循环写盘');
+  assert.equal(h.proxyCreations.length, creationsBefore, '刷新回调不得反向触发代理重建循环');
+  await h.manager.stop();
+  onRefreshed!('dsh-auth-test=STALE-AFTER-STOP');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'dsh-auth-test=REFRESHED-1', 'stop 后旧代理的迟到刷新回调必须忽略');
+  assert.ok(saves >= 2);
+  h.manager.dispose();
+});
+
+test('T-C 令牌热更新：已有代理同一目标/传输方式时调用 setToken 覆盖并更新 proxyKey，不重建代理', async () => {
+  const logs: string[] = [];
+  const setTokenCalls: string[] = [];
+  let creations = 0;
+  const h = makeHarness(
+    { pollMs: 5, wsTransport: 'tunnel' },
+    {
+      log: (l) => logs.push(l),
+      startTimeoutMs: 5000,
+      proxyFirstExchangeGraceMs: 0,
+      probeService: async (_host, _port, _timeout, token) => (token ? 'dsh' : 'down'),
+      proxyFactory: (opts) => {
+        creations += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        const rec = {
+          url: `http://127.0.0.1:${59500 + creations}/`,
+          sessionCookie: `session-${opts.token}`,
+          start: async () => { h.proxyStarts += 1; },
+          stop: async () => { h.proxyStops += 1; },
+          setToken: async (t: string) => {
+            setTokenCalls.push(t);
+            rec.sessionCookie = `session-${t}`;
+          },
+        };
+        return rec;
+      },
+    },
+  );
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-A\n');
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  assert.equal(creations, 1);
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-B\n');
+  const refreshDeadline = Date.now() + 500;
+  while (setTokenCalls.length < 1 && Date.now() < refreshDeadline) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(setTokenCalls, ['TOK-B'], '令牌变化应走 setToken 热更新');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(creations, 1, '热更新不应重建代理');
+  assert.equal(h.proxyStarts, 1);
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'session-TOK-B', '热更新后的会话 Cookie 应持久化');
+  assert.equal(h.manager.getSnapshot().state, 'ready');
+  assert.ok(h.manager.getSnapshot().url?.includes('token=TOK-B'), '快照 URL 应刷新为新令牌');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('数值配置校验纯函数：0/负/NaN/Infinity 回退默认', () => {
+  assert.equal(normalizePositiveMsOption(undefined, 60000), 60000);
+  assert.equal(normalizePositiveMsOption(120, 60000), 120);
+  for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.equal(normalizePositiveMsOption(bad, 60000), 60000, `positive ms bad=${String(bad)}`);
+  }
+  assert.equal(normalizeNonNegativeMsOption(0, 250), 0);
+  for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(normalizeNonNegativeMsOption(bad, 250), 250, `non-negative ms bad=${String(bad)}`);
+  }
+  assert.equal(normalizeJitterRatioOption(0), 0);
+  assert.equal(normalizeJitterRatioOption(1), 1);
+  for (const bad of [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(normalizeJitterRatioOption(bad), 0.2, `jitter bad=${String(bad)}`);
+  }
+  // base=0 必须回退默认 250ms，而不是生成 1ms 紧密重试
+  assert.equal(computeProxyRetryDelayMs(1, 0, 4000, 0), 250);
+  assert.equal(computeProxyRetryDelayMs(1, -5, 4000, 0), 250);
+  assert.equal(computeProxyRetryDelayMs(1, Number.NaN, 4000, 0), 250);
+  assert.equal(computeProxyRetryDelayMs(1, Number.POSITIVE_INFINITY, 4000, 0), 250);
+  assert.equal(computeProxyRetryDelayMs(1, 100, 0, 0), 100);
+  assert.equal(computeProxyRetryDelayMs(1, 100, Number.POSITIVE_INFINITY, 0), 100);
+  assert.equal(computeProxyRetryDelayMs(1, 100, Number.NaN, 0), 100);
+  assert.equal(computeProxyRetryDelayMs(1, 250, 4000, Number.NaN, () => 0.5), 250);
+  assert.equal(computeProxyRetryMinWakeDelayMs(0, 0), 0);
+  assert.equal(computeProxyRetryMinWakeDelayMs(0, -1), 250);
+  assert.equal(computeProxyRetryMinWakeDelayMs(Number.NaN, Number.NaN), 250);
+  assert.equal(computeProxyRetryMinWakeDelayMs(100, Number.POSITIVE_INFINITY), 250);
+  // probeBackoffMaxMs=Infinity 必须拦截回退默认上限（不能无限放大等待）
+  assert.equal(computeStartupProbePollDelay(3, 500, Number.POSITIVE_INFINITY), Math.min(2000, 500 * 8));
+  assert.equal(computeStartupProbePollDelay(3, 500, 0), Math.min(2000, 500 * 8));
+  assert.equal(computeStartupProbePollDelay(3, 500, -1), Math.min(2000, 500 * 8));
+  assert.equal(computeStartupProbePollDelay(3, 500, Number.NaN), Math.min(2000, 500 * 8));
+  assert.equal(computeStartupProbePollDelay(3, 500, 800), 800);
+});
+
+// —— 第二轮终审增量修复回归 ——
+
+test('数值配置校验纯函数：毫秒项拒绝 0.5/0.9/小数/超上限（含 proxyReady 3600000 与其余 600000 上限）', () => {
+  for (const bad of [0.5, 0.9, 1.5, 0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(normalizePositiveMsOption(bad, 60000), 60000, `positive ms bad=${String(bad)}`);
+  }
+  assert.equal(normalizePositiveMsOption(3600000, 60000, 3600000), 3600000);
+  assert.equal(normalizePositiveMsOption(3600001, 60000, 3600000), 60000, '超过连接窗口上限必须回退默认');
+  assert.equal(normalizePositiveMsOption(600001, 250), 250, '超过 600000 上限必须回退默认');
+  for (const bad of [0.5, 0.9, 1.5, -0.5, 600001, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.equal(normalizeNonNegativeMsOption(bad, 250), 250, `non-negative ms bad=${String(bad)}`);
+  }
+  assert.equal(normalizeNonNegativeMsOption(0, 250), 0);
+  assert.equal(normalizeNonNegativeMsOption(600000, 250), 600000);
+  // 退避计算函数同样不接受 0.5/0.9 与超上限
+  assert.equal(computeProxyRetryDelayMs(1, 0.5, 4000, 0), 250);
+  assert.equal(computeProxyRetryDelayMs(1, 0.9, 4000, 0), 250);
+  assert.equal(computeProxyRetryDelayMs(1, 250, 600001, 0), 250);
+  assert.equal(computeProxyRetryMinWakeDelayMs(0, 0.5), 250);
+  assert.equal(computeProxyRetryMinWakeDelayMs(0, 0.9), 250);
+  assert.equal(computeProxyRetryMinWakeDelayMs(0, 600001), 250);
+  assert.equal(computeStartupProbePollDelay(3, 500, 1.5), Math.min(2000, 500 * 8));
+  assert.equal(computeStartupProbePollDelay(3, 500, 0.9), Math.min(2000, 500 * 8));
+  assert.equal(computeStartupProbePollDelay(3, 500, 600001), Math.min(2000, 500 * 8));
+});
+
+test('运行期数值配置兜底：proxyReadyTimeoutMs=0.5 不被接受为 1ms/0ms 紧密重试而回退默认 60s 窗口', async () => {
+  let attempts = 0;
+  const h = makeHarness(
+    {
+      externalToken: 'TOK', timeoutMs: 100, pollMs: 5,
+      proxyReadyTimeoutMs: 0.5,
+      proxyRetryBaseDelayMs: 0.9,
+      proxyRetryMaxDelayMs: 4000,
+      proxyRetryJitterRatio: 0,
+      proxyRetryMinWakeDelayMs: 0.5,
+      proxyExchangeTimeoutMs: 0.5,
+      probeBackoffMaxMs: 0.5,
+    },
+    {
+      startTimeoutMs: 5000,
+      proxyFactory: () => {
+        attempts += 1;
+        throw new Error('token exchange failed (network)');
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const p = h.manager.ensureRunning();
+  const firstDeadline = Date.now() + 500;
+  while (attempts < 1 && Date.now() < firstDeadline) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(attempts >= 1);
+  await new Promise((r) => setTimeout(r, 40));
+  // 若误接受 0.5ms 窗口会瞬间 deadline 到期置 failed；正确回退 60s 窗口 + 250ms base 时仍在退避重试
+  assert.notEqual(h.manager.getSnapshot().state, 'failed', '非法 0.5 不得导致 0ms/1ms 紧密重试并立刻失败');
+  assert.ok(attempts <= 2, '回退默认 base=250ms，40ms 内不应高频重试');
+  h.manager.dispose();
+  const s = await p;
+  assert.equal(s.state, 'failed');
+  assert.equal(s.errorVars?.seconds, 60, '失败秒数按默认 60000ms 计算，证明 0.5 已被拒绝');
+});
+
+test('T-C 令牌热更新后 401 刷新仍持久化 Cookie：旧闭包按当前代理绑定校验生效', async () => {
+  const setTokenCalls: string[] = [];
+  let creations = 0;
+  let latestRefresh: ((cookie: string) => void | Promise<void>) | undefined;
+  const h = makeHarness(
+    { pollMs: 5 },
+    {
+      startTimeoutMs: 5000,
+      proxyFirstExchangeGraceMs: 0,
+      probeService: async (_host, _port, _timeout, token) => (token ? 'dsh' : 'down'),
+      proxyFactory: (opts) => {
+        creations += 1;
+        h.proxyCreations.push({ target: { ...opts.target }, token: opts.token, initialCookie: opts.initialCookie });
+        latestRefresh = opts.onCookieRefreshed;
+        const rec = {
+          url: `http://127.0.0.1:${59600 + creations}/`,
+          sessionCookie: opts.initialCookie ?? `session-${opts.token}`,
+          start: async () => { h.proxyStarts += 1; },
+          stop: async () => { h.proxyStops += 1; },
+          setToken: async (t: string) => {
+            setTokenCalls.push(t);
+            rec.sessionCookie = `session-${t}`;
+            await opts.onCookieRefreshed?.(`dsh-auth-test=SET-TOKEN-${t}`);
+          },
+        };
+        return rec;
+      },
+    },
+  );
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-A\n');
+  const s = await p;
+  assert.equal(s.state, 'ready');
+  assert.equal(creations, 1);
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-B\n');
+  const refreshDeadline = Date.now() + 500;
+  while (setTokenCalls.length < 1 && Date.now() < refreshDeadline) await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(setTokenCalls, ['TOK-B'], '令牌变化应走 setToken 热更新');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(creations, 1, '热更新不应重建代理');
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'session-TOK-B', '热更新完成后持久化最新会话 Cookie');
+  assert.ok(latestRefresh, '应捕获旧代理闭包中的 onCookieRefreshed 回调');
+  // 模拟后续转发 401 自动重新交换成功：旧闭包捕获的是 TOK-A，但必须按当前代理绑定（TOK-B）校验并持久化
+  latestRefresh!('dsh-auth-test=AFTER-401-B');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'dsh-auth-test=AFTER-401-B', '热更新后 401 刷新必须重新持久化新 Cookie');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C ensureProxyForReady：非 disconnect 取消导致 superseded 且凭据非空无代理 → 置可重试失败快照而非 ready', async () => {
+  let releaseStart: (() => void) | null = null;
+  let created = 0;
+  let stopped = 0;
+  const h = makeHarness(
+    { externalToken: 'TOK', timeoutMs: 100, pollMs: 5 },
+    {
+      startTimeoutMs: 5000,
+      proxyFactory: () => {
+        created += 1;
+        return {
+          url: 'http://127.0.0.1:59011/',
+          sessionCookie: 'session-TOK',
+          start: () => new Promise<void>((resolve) => { releaseStart = resolve; }),
+          stop: async () => { stopped += 1; },
+          setToken: async () => {},
+        };
+      },
+    },
+  );
+  h.probeQueue = ['dsh'];
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 500;
+  while (releaseStart === null && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(created, 1, '应已进入代理慢启动');
+  const priv = h.manager as unknown as { stopProxy(kind?: 'disconnect' | 'other'): Promise<void> };
+  await priv.stopProxy();
+  releaseStart!();
+  const s = await p;
+  assert.equal(s.state, 'failed', '凭据非空但代理因非 disconnect 原因被清空：不得无代理 ready');
+  assert.equal(s.error, 'err.proxyFailed');
+  assert.equal(stopped, 1, '过时代理应被停止');
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '失败路径不得登记使用者');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '失败路径不得发布 owner pid');
+  h.manager.dispose();
+});
+
+test('T-C ensureProxyForReady：令牌变化触发新一轮代理使旧轮 superseded → 跟随当前 in-flight 轮次并最终就绪', async () => {
+  let releaseA: (() => void) | null = null;
+  let releaseB: (() => void) | null = null;
+  let creations = 0;
+  const h = makeHarness(
+    { pollMs: 5 },
+    {
+      startTimeoutMs: 5000,
+      proxyFirstExchangeGraceMs: 0,
+      probeService: async (_host, _port, _timeout, token) => (token ? 'dsh' : 'down'),
+      proxyFactory: (opts) => {
+        creations += 1;
+        const token = opts.token;
+        h.proxyCreations.push({ target: { ...opts.target }, token, initialCookie: opts.initialCookie });
+        return {
+          url: `http://127.0.0.1:${59700 + creations}/`,
+          sessionCookie: `session-${token}`,
+          start: () => new Promise<void>((resolve) => {
+            if (token === 'TOK-A') releaseA = resolve;
+            else releaseB = resolve;
+          }),
+          stop: async () => { h.proxyStops += 1; },
+          setToken: async () => {},
+        };
+      },
+    },
+  );
+  const p = h.manager.ensureRunning();
+  const spawnDeadline = Date.now() + 500;
+  while (h.spawnCount === 0 && Date.now() < spawnDeadline) await new Promise((r) => setTimeout(r, 5));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-A\n');
+  const deadlineA = Date.now() + 500;
+  while (releaseA === null && Date.now() < deadlineA) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(creations, 1, '应先创建 TOK-A 代理并进入慢启动');
+  // 让等待循环进入 ensureProxyForReady（探测 dsh）后令牌热变化触发新一轮 TOK-B
+  await new Promise((r) => setTimeout(r, 15));
+  h.child?.emitStdout('dsh web: http://127.0.0.1:3080/?token=TOK-B\n');
+  const deadlineB = Date.now() + 500;
+  while (releaseB === null && Date.now() < deadlineB) await new Promise((r) => setTimeout(r, 5));
+  assert.equal(creations, 2, '令牌变化应触发新一轮代理创建（旧代理尚未挂回）');
+  releaseA!();
+  await new Promise((r) => setTimeout(r, 20));
+  releaseB!();
+  const s = await p;
+  assert.equal(s.state, 'ready', '旧轮 superseded 后应跟随新一轮 in-flight 并成功就绪');
+  assert.equal(s.error, null);
+  assert.equal(s.embedUrl, 'http://127.0.0.1:59702/', '最终挂上 TOK-B 的新代理');
+  assert.ok(h.proxyStops >= 1, '旧 TOK-A 代理完成时应被停止');
+  assert.equal(h.cookieJar.get('127.0.0.1:3080'), 'session-TOK-B', '持久化新令牌会话 Cookie');
+  await h.manager.stop();
+  h.manager.dispose();
+});
+
+test('T-C enterReady 并发 stop：owner pid 发布 await 期间停止 → 回收 owner 记录、不登记使用者', async () => {
+  let releaseSave: (() => void) | null = null;
+  let saveStarted = false;
+  const ownerJar = new Map<string, number>();
+  const h = makeHarness(
+    { pollMs: 5, timeoutMs: 100 },
+    {
+      startTimeoutMs: 5000,
+      ownerStore: {
+        load: (_host, _port) => ownerJar.get('127.0.0.1:3080') ?? null,
+        save: async (_host, _port, pid) => {
+          saveStarted = true;
+          await new Promise<void>((resolve) => { releaseSave = resolve; });
+          ownerJar.set('127.0.0.1:3080', pid);
+        },
+        clear: (_host, _port) => { ownerJar.delete('127.0.0.1:3080'); },
+      },
+    },
+  );
+  h.probeQueue = ['down', 'dsh'];
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 500;
+  while (!saveStarted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(saveStarted, '应进入 publishOwnerPid 的异步保存');
+  const stopP = h.manager.stop();
+  releaseSave!();
+  await stopP;
+  await p;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.manager.getSnapshot().state, 'idle', '并发 stop 后最终保持 idle');
+  assert.equal(ownerJar.has('127.0.0.1:3080'), false, '发布 await 期间被 stop：owner 记录必须回收不得残留');
+  assert.equal(h.usersJar.has('127.0.0.1:3080'), false, '取消路径不得登记使用者');
+  assert.ok((h.child?.killed.length ?? 0) > 0, '自启子进程应被停止');
+  h.manager.dispose();
+});
+
+test('T-C enterReady 并发 stop：registerSelf await 期间停止 → 撤销使用者登记且不残留 owner 记录', async () => {
+  let releaseUsersSave: (() => void) | null = null;
+  let usersSaveStarted = false;
+  let saveCalls = 0;
+  const usersJar = new Map<string, number[]>();
+  const h = makeHarness(
+    { pollMs: 5, timeoutMs: 100 },
+    {
+      startTimeoutMs: 5000,
+      usersStore: {
+        load: (_host, _port) => {
+          const list = usersJar.get('127.0.0.1:3080');
+          return list === undefined ? null : { extPids: [...list] };
+        },
+        save: async (_host, _port, record) => {
+          saveCalls += 1;
+          if (saveCalls === 1) {
+            usersSaveStarted = true;
+            await new Promise<void>((resolve) => { releaseUsersSave = resolve; });
+          }
+          const current = usersJar.get('127.0.0.1:3080') ?? [];
+          usersJar.set('127.0.0.1:3080', [...current, ...record.extPids.filter((pid) => !current.includes(pid))]);
+        },
+        clear: (_host, _port) => { usersJar.delete('127.0.0.1:3080'); },
+      },
+    },
+  );
+  h.probeQueue = ['down', 'dsh'];
+  const p = h.manager.ensureRunning();
+  const deadline = Date.now() + 500;
+  while (!usersSaveStarted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  assert.ok(usersSaveStarted, '应进入 registerSelf 的异步保存');
+  const stopP = h.manager.stop();
+  await new Promise((r) => setTimeout(r, 10)); // 让 stop 的注销先完成（此时保存尚未落盘）
+  releaseUsersSave!();
+  await stopP;
+  await p;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.manager.getSnapshot().state, 'idle', '并发 stop 后最终保持 idle');
+  assert.equal(usersJar.has('127.0.0.1:3080'), false, '登记 await 期间被 stop：必须撤销刚写入的使用者登记');
+  assert.equal(h.ownerJar.has('127.0.0.1:3080'), false, '取消路径不得残留 owner 记录');
+  assert.ok((h.child?.killed.length ?? 0) > 0, '自启子进程应被停止');
+  h.manager.dispose();
 });

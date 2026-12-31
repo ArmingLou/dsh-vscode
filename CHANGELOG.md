@@ -1,3 +1,17 @@
+## [99.0.18] - 2026-12-30
+
+### 优化（面板嵌入代理持续退避重试 / 探针错峰 / 交换超时与持久化 Cookie 快路径）
+
+- **代理就绪重试**：`src/service/manager.ts` 的 `ensureProxy` 由固定 3 次（间隔 1s）改为持续指数退避重试（默认 250ms→500ms→1s→2s→4s 封顶 + 有界抖动），直到连接窗口（默认 60s）截止；截止后只记录一次可重试诊断并进入可重试失败状态（`err.proxyFailed`），不登记使用者/发布 owner pid；`getProxyRetryDiagnostics()` 暴露尝试次数与最近错误；成功与停止时重置退避。
+- **取消与并发**：`ensureProxy` 改为返回真实结果（`ProxyEnsureResult`：`ready/none/cancelled/failed/superseded`）并 single-flight（同 key 复用 in-flight Promise）；调用方在 await 后校验 `stopRequested`/`disposed`/`proxyGeneration`/子进程身份与存活/代理非空，取消/失败路径不再 `rememberLastToken`/`enterReady`/发布 pid/注册使用者；`enterReady` 内部亦加取消守卫；stop/disconnect/代次变化/凭据变化取消 pending timer 且完成后不复活。
+- **配置层接入与校验**：`proxyReadyTimeoutMs`/`proxyRetryBaseDelayMs`/`proxyRetryMaxDelayMs`/`proxyRetryJitterRatio`/`proxyRetryMinWakeDelayMs`/`proxyExchangeTimeoutMs`/`probeBackoffMaxMs` 接入 `DshConfig`、`src/extension.ts` 的 `toManagerOptions`、`package.json` configuration 与 `package.nls*.json` 描述；所有新数值配置做有限性/正数/非负/0..1 范围校验，非法回退默认（base=0 回退 250ms 而非 1ms，`probeBackoffMaxMs=Infinity` 拦截）。
+- **探针错峰与事件唤醒**：启动期探针轮询改为指数退避（`probeBackoffMaxMs`，默认上限 2000ms），保留启动超时 8s/pollMs 配置；探针结果为 `dsh`/`dsh-unauthenticated` 时更新就绪标记并立即唤醒/触发 `ensureProxy`（可提前唤醒退避但保留最小等待）；探针未显示 DSH 就绪前不做连续长耗时 exchange（宽限后仅保留一次有界首试，失败后待探针就绪事件接管），保留 `FIRST_EXCHANGE_GRACE_MS=500` 宽限。
+- **交换超时与错误分类**：`src/service/proxy.ts` 新增选项 `exchangeTimeoutMs`（默认 5000ms，manager 透传可配置 `proxyExchangeTimeoutMs`）；超时主动销毁请求并抛出可重试的 `ProxyExchangeError`（`timeout`/`unauthorized`/`http`/`no_cookie`/`network`/`no_token`，均标记 `retryable=true`），`setToken` 失败同样带错误分类，成功清空最近错误；失败交由 `ensureProxy` 退避重试直至窗口截止。
+- **持久化 Cookie 复用与刷新回调**：保留多窗口独立 peer/新 `lastLaunchToken` 语义；仅在无新令牌，或 exchange 连续失败（401/超时）且存在持久化 sessionCookie 时，先用轻量探测校验 Cookie，每个连接窗口仅尝试一次 `initialCookie` 快路径，失效/未确认则回落令牌 exchange；`DshProxy` 新增 `onCookieRefreshed` 回调，在 start/`setToken`/转发 401 自动重新交换导致 Cookie 变化时通知 manager 重新持久化（同值去重、stop/dispose/代次失效后忽略，回调异常不影响转发，防循环/泄漏）。
+- **令牌热更新与 proxyKey 统一**：抽取 `proxyKeyFor` 统一 key 格式（含 `@ws=` 后缀）；同一目标与传输方式下令牌轮换调用 `setToken` 热更新并刷新 `proxyKey`/持久化 Cookie，失败则回落重建。
+- **测试**：`test/manager.test.ts` 新增 14 项、`test/proxy.test.ts` 新增 6 项、`test/config.test.ts` 新增 2 项、`test/package.test.ts` 新增 1 项，覆盖持续重试/退避时序/deadline 失败不登记/探针退避与事件唤醒/stop、child 退出、dispose 取消不复活/single-flight/真实 Cookie 快路径与轻量校验/刷新回调去重与过期忽略/令牌热更新/数值配置 0、负、NaN、Infinity 校验/schema 默认值；全量 608 项测试通过。
+- 版本同步 bump 至 99.0.18（`package.json`、`package-lock.json`、`bridge-client/package.json`、`bridge-client/lib/client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.17] - 2026-12-30
 
 ### 修复（dsh 0.4.0-rc.2 冷启动慢导致超时后无法重连的状态机死锁）

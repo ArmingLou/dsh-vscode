@@ -5,7 +5,7 @@ import http from 'node:http';
 import { createHash } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
-import { DshProxy } from '../src/service/proxy';
+import { DshProxy, ProxyExchangeError, DEFAULT_EXCHANGE_TIMEOUT_MS } from '../src/service/proxy';
 
 const DSH_HTML = '<!doctype html><html><head><script>window.__DSH_BOOT__ = {}</script></head><body></body></html>';
 
@@ -637,6 +637,197 @@ test('原生 WS 升级 Origin 门禁：本代理 Origin / 缺省 Origin 放行',
     assert.equal(await rawUpgradeStatus(port, `http://127.0.0.1:${port}`), 101, '同源 Origin 应放行');
     assert.equal(await rawUpgradeStatus(port, `http://localhost:${port}`), 101, 'localhost 同端口应放行');
     assert.equal(await rawUpgradeStatus(port), 101, '缺省 Origin（自连/非浏览器客户端）应放行');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+// —— T-C：exchange 超时/错误分类/可重试 + 预置 Cookie 快路径 ——
+
+function serveScriptedExchange(handler: (req: http.IncomingMessage, res: http.ServerResponse) => void): Promise<{ port: number; close: () => Promise<void>; closedRequests: () => number }> {
+  return new Promise((resolve) => {
+    let closed = 0;
+    const server = http.createServer((req, res) => {
+      req.on('close', () => { closed += 1; });
+      handler(req, res);
+    });
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        port: (server.address() as AddressInfo).port,
+        closedRequests: () => closed,
+        close: () => new Promise((r) => {
+          server.closeAllConnections?.();
+          server.close(() => r());
+        }),
+      });
+    });
+  });
+}
+
+test('exchange 超时：按 exchangeTimeoutMs 主动销毁请求并返回可重试 timeout 错误', async () => {
+  const srv = await serveScriptedExchange(() => { /* 永不响应，触发超时 */ });
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: srv.port }, token: 'TOKEN123', exchangeTimeoutMs: 50 });
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      () => proxy.start(),
+      (err: unknown) => {
+        assert.ok(err instanceof ProxyExchangeError);
+        assert.equal(err.code, 'timeout');
+        assert.equal(err.retryable, true);
+        assert.match(err.message, /token exchange failed/);
+        return true;
+      },
+    );
+    assert.ok(Date.now() - startedAt < 2000, '应按配置的短超时快速失败');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(srv.closedRequests() >= 1, '超时后应销毁挂起的交换请求');
+    assert.equal(proxy.exchangeError?.code, 'timeout');
+  } finally {
+    await proxy.stop();
+    await srv.close();
+  }
+});
+
+test('exchange 401：返回 unauthorized 可重试错误并可进行下一次交换', async () => {
+  let calls = 0;
+  const srv = await serveScriptedExchange((req, res) => {
+    calls += 1;
+    const url = new URL(req.url ?? '/', 'http://dsh.invalid');
+    if (url.searchParams.get('token') === 'GOOD') {
+      res.writeHead(303, { location: '/', 'set-cookie': 'dsh-auth-test=S1; Path=/; HttpOnly; SameSite=Strict' });
+      res.end();
+      return;
+    }
+    res.writeHead(401);
+    res.end('bad token');
+  });
+  try {
+    const bad = new DshProxy({ target: { host: '127.0.0.1', port: srv.port }, token: 'BAD', exchangeTimeoutMs: 500 });
+    await assert.rejects(() => bad.start(), (err: unknown) => {
+      assert.ok(err instanceof ProxyExchangeError);
+      assert.equal(err.code, 'unauthorized');
+      assert.equal(err.status, 401);
+      assert.equal(err.retryable, true);
+      return true;
+    });
+    assert.equal(bad.exchangeError?.code, 'unauthorized');
+    await bad.stop();
+    assert.equal(calls, 1);
+    const good = new DshProxy({ target: { host: '127.0.0.1', port: srv.port }, token: 'GOOD', exchangeTimeoutMs: 500 });
+    await good.start();
+    assert.equal(good.exchangeError, null, '成功后应清空最近交换错误');
+    await good.stop();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('exchange 非 303：返回 http 可重试错误；303 缺会话 Cookie：返回 no_cookie', async () => {
+  const bad = await serveScriptedExchange((_req, res) => {
+    res.writeHead(500);
+    res.end('boom');
+  });
+  try {
+    const proxy = new DshProxy({ target: { host: '127.0.0.1', port: bad.port }, token: 'T', exchangeTimeoutMs: 500 });
+    await assert.rejects(() => proxy.start(), (err: unknown) => {
+      assert.ok(err instanceof ProxyExchangeError);
+      assert.equal(err.code, 'http');
+      assert.equal(err.status, 500);
+      assert.equal(err.retryable, true);
+      return true;
+    });
+    await proxy.stop();
+  } finally {
+    await bad.close();
+  }
+  const noCookie = await serveScriptedExchange((_req, res) => {
+    res.writeHead(303, { location: '/' });
+    res.end();
+  });
+  try {
+    const proxy = new DshProxy({ target: { host: '127.0.0.1', port: noCookie.port }, token: 'T', exchangeTimeoutMs: 500 });
+    await assert.rejects(() => proxy.start(), (err: unknown) => {
+      assert.ok(err instanceof ProxyExchangeError);
+      assert.equal(err.code, 'no_cookie');
+      assert.equal(err.retryable, true);
+      return true;
+    });
+    await proxy.stop();
+  } finally {
+    await noCookie.close();
+  }
+});
+
+test('exchange 默认超时常量为 5000ms；预置 Cookie 快路径不发起任何交换请求', async () => {
+  assert.equal(DEFAULT_EXCHANGE_TIMEOUT_MS, 5000);
+  let hits = 0;
+  const srv = await serveScriptedExchange(() => { hits += 1; });
+  const proxy = new DshProxy({ target: { host: '127.0.0.1', port: srv.port }, token: '', initialCookie: 'dsh-auth-test=SESSION-1' });
+  try {
+    await proxy.start();
+    assert.equal(hits, 0, '预置 Cookie 模式不得发起令牌交换');
+    assert.equal(proxy.sessionCookie, 'dsh-auth-test=SESSION-1');
+  } finally {
+    await proxy.stop();
+    await srv.close();
+  }
+});
+
+test('预置 Cookie 真实语义：start 跳过交换直接成功；转发 401 自动用令牌刷新并通知 onCookieRefreshed', async () => {
+  const dsh = await serveFakeDsh();
+  // 预置一个已失效 Cookie（真实 dsh 重启后旧会话即失效）；token 仍有效
+  const staleCookie = 'dsh-auth-test=STALE-SESSION';
+  const refreshed: string[] = [];
+  const proxy = new DshProxy({
+    target: { host: '127.0.0.1', port: dsh.port },
+    token: dsh.token,
+    initialCookie: staleCookie,
+    onCookieRefreshed: (c) => { refreshed.push(c); },
+  });
+  try {
+    await proxy.start();
+    assert.equal(proxy.sessionCookie, staleCookie, 'start(initialCookie) 应直接采用预置 Cookie，不发起交换');
+    assert.equal(dsh.requests.filter((r) => r.url.includes('token=')).length, 0, 'start 不得发起令牌交换');
+    assert.equal(refreshed.length, 0, 'start 未交换不应触发刷新回调');
+    // 转发请求：上游对旧 Cookie 返回 401 → forward 内部 exchange 拿到新 Cookie 并重试成功
+    const res = await fetch(proxy.url + 'api/rpc', { method: 'POST', body: '{}' });
+    assert.equal(res.status, 200, '401 后应自动重新交换并重试成功');
+    assert.notEqual(proxy.sessionCookie, staleCookie, '代理内存 Cookie 应刷新为新会话');
+    assert.equal(refreshed.length, 1, '刷新成功后应通知一次 onCookieRefreshed');
+    assert.equal(refreshed[0], proxy.sessionCookie, '回调应收到刷新后的 Cookie 值');
+    assert.ok(refreshed[0].startsWith('dsh-auth-'));
+    assert.equal(dsh.requests.filter((r) => r.url.includes('token=')).length, 1, '401 后应发起一次令牌交换');
+  } finally {
+    await proxy.stop();
+    await dsh.close();
+  }
+});
+
+test('onCookieRefreshed 抛出同步/异步异常：仅记日志、不影响 start 与转发', async () => {
+  const dsh = await serveFakeDsh();
+  const logs: string[] = [];
+  let calls = 0;
+  const proxy = new DshProxy({
+    target: { host: '127.0.0.1', port: dsh.port },
+    token: dsh.token,
+    log: (l) => logs.push(l),
+    onCookieRefreshed: () => {
+      calls += 1;
+      if (calls === 1) throw new Error('sync callback boom');
+      return Promise.reject(new Error('async callback boom'));
+    },
+  });
+  try {
+    await proxy.start();
+    const res = await fetch(proxy.url);
+    assert.equal(res.status, 200, '回调异常不得阻断代理启动与转发');
+    dsh.revokeSessions();
+    const res2 = await fetch(proxy.url);
+    assert.equal(res2.status, 200, '刷新回调异步拒绝也不得阻断 401 自愈转发');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(logs.some((l) => l.includes('会话 Cookie 刷新回调失败')), '回调异常应记录日志而非抛出');
   } finally {
     await proxy.stop();
     await dsh.close();

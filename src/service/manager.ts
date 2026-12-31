@@ -76,6 +76,23 @@ export interface ManagerOptions {
    * 透传给面板代理，由其在页面注入传输模式标记，供 ws-shim 决策。
    */
   wsTransport?: 'auto' | 'native' | 'tunnel';
+  /**
+   * 面板代理就绪重试的连接窗口（毫秒，默认 60000）：窗口内持续指数退避重试，
+   * 窗口截止后停止并展示可重试错误；不随更短的 startTimeoutMs 提前放弃。
+   */
+  proxyReadyTimeoutMs?: number;
+  /** 代理重试指数退避基础间隔（毫秒，默认 250） */
+  proxyRetryBaseDelayMs?: number;
+  /** 代理重试指数退避上限间隔（毫秒，默认 4000） */
+  proxyRetryMaxDelayMs?: number;
+  /** 代理重试退避抖动比例（0~1，默认 0.2；单测可设 0 取得确定时序） */
+  proxyRetryJitterRatio?: number;
+  /** 事件提前唤醒退避等待的最小等待（毫秒，默认 250）：唤醒不早于该值触发，避免高频重试 */
+  proxyRetryMinWakeDelayMs?: number;
+  /** 单次令牌交换请求超时（毫秒，默认 5000），透传给面板代理 */
+  proxyExchangeTimeoutMs?: number;
+  /** 启动期探测轮询退避上限（毫秒，默认取 max(pollMs, min(2000, pollMs*16))） */
+  probeBackoffMaxMs?: number;
 }
 
 /**
@@ -98,10 +115,13 @@ export function isNoOpenStderr(stderr: string): boolean {
  * @returns 令牌字符串；未匹配返回 null
  */
 export function extractAuthToken(output: string): string | null {
-  const m = /dsh web:\s*(https?:\/\/\S+)/.exec(output);
-  if (!m) return null;
+  // 取最后一条启动行（同一进程重复打印/令牌轮换时以最新令牌为准；LAN 行无 dsh web: 前缀不匹配）
+  let last: RegExpExecArray | null = null;
+  const re = /dsh web:\s*(https?:\/\/\S+)/g;
+  for (let m = re.exec(output); m !== null; m = re.exec(output)) last = m;
+  if (!last) return null;
   try {
-    const token = new URL(m[1]).searchParams.get('token');
+    const token = new URL(last[1]).searchParams.get('token');
     return token !== null && token !== '' ? token : null; // 空令牌视为未解析
   } catch {
     return null;
@@ -262,7 +282,7 @@ export interface ManagerDeps {
    * 新版 dsh 的 SameSite=Strict 会话 Cookie 在 VS Code webview（跨站子框架）中无法回传，
    * 面板必须经扩展宿主代理访问；旧版 dsh 无令牌时不需要代理。
    */
-  proxyFactory?: (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string>; wsTransport?: 'auto' | 'native' | 'tunnel' }) => DshProxyLike;
+  proxyFactory?: (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string>; wsTransport?: 'auto' | 'native' | 'tunnel'; exchangeTimeoutMs?: number; onCookieRefreshed?: (cookie: string) => void | Promise<void> }) => DshProxyLike;
 }
 
 /**
@@ -466,10 +486,98 @@ const DEFAULT_FOREIGN_RECHECK_DELAY_MS = 750;
 const DEFAULT_PROXY_FIRST_EXCHANGE_GRACE_MS = 500;
 /** 「崩溃后换端口重启」的最大轮数（防死循环；超过后报启动崩溃） */
 const PORT_FALLBACK_MAX_ROUNDS = 3;
-/** ensureProxy 失败重试次数 */
-const PROXY_RETRY_ATTEMPTS = 3;
-/** ensureProxy 重试间隔（毫秒） */
-const PROXY_RETRY_DELAY_MS = 1000;
+/** ensureProxy 就绪连接窗口默认值（毫秒）：窗口内持续指数退避重试，窗口截止后停止 */
+const DEFAULT_PROXY_READY_TIMEOUT_MS = 60000;
+/** ensureProxy 指数退避：基础间隔/上限/抖动比例（毫秒） */
+const DEFAULT_PROXY_RETRY_BASE_DELAY_MS = 250;
+const DEFAULT_PROXY_RETRY_MAX_DELAY_MS = 4000;
+const DEFAULT_PROXY_RETRY_JITTER_RATIO = 0.2;
+/** 事件提前唤醒退避等待的最小等待（毫秒） */
+const DEFAULT_PROXY_RETRY_MIN_WAKE_DELAY_MS = 250;
+/** 单次令牌交换请求超时默认值（毫秒） */
+const DEFAULT_PROXY_EXCHANGE_TIMEOUT_MS = 5000;
+/** 毫秒配置的 schema 上限：连接窗口 3600000ms（1 小时），其余退避/超时 600000ms（10 分钟） */
+const MAX_PROXY_READY_TIMEOUT_MS = 3_600_000;
+const MAX_PROXY_MS_OPTION = 600_000;
+/** 连续 exchange 失败达到该次数且存在持久化 Cookie 时，提前以 initialCookie 探测/复用 */
+const PROXY_COOKIE_FALLBACK_AFTER_EXCHANGE_FAILURES = 2;
+
+/** ensureProxy 单次调用结果：调用方据此决定是否允许继续 enterReady/登记 */
+export type ProxyEnsureResult = 'ready' | 'none' | 'cancelled' | 'failed' | 'superseded';
+
+/**
+ * 正数毫秒配置校验：仅接受有限、整数且 1..max 的数值，否则回退默认
+ * （0/负数/小数/NaN/Infinity/超过 schema 上限均非法，避免 Math.round 后 0ms 紧密重试）。
+ */
+export function normalizePositiveMsOption(
+  value: number | undefined,
+  fallback: number,
+  max: number = MAX_PROXY_MS_OPTION,
+): number {
+  return value !== undefined && Number.isFinite(value) && Number.isInteger(value) && value >= 1 && value <= max
+    ? value
+    : fallback;
+}
+
+/**
+ * 非负毫秒配置校验：仅接受有限、整数且 0..max 的数值，否则回退默认
+ * （负数/小数/NaN/Infinity/超过 schema 上限非法；0 允许=关闭最小等待限制）。
+ */
+export function normalizeNonNegativeMsOption(
+  value: number | undefined,
+  fallback: number,
+  max: number = MAX_PROXY_MS_OPTION,
+): number {
+  return value !== undefined && Number.isFinite(value) && Number.isInteger(value) && value >= 0 && value <= max
+    ? value
+    : fallback;
+}
+
+/** 抖动比例校验：仅接受有限且 0..1，非法回退默认 0.2（0 合法=确定性） */
+export function normalizeJitterRatioOption(value: number | undefined): number {
+  return value !== undefined && Number.isFinite(value) && value >= 0 && value <= 1
+    ? value
+    : DEFAULT_PROXY_RETRY_JITTER_RATIO;
+}
+
+/** 计算代理重试指数退避延迟（纯函数，便于 0/负/NaN/Infinity 单测） */
+export function computeProxyRetryDelayMs(
+  attempt: number,
+  baseDelayMs?: number,
+  maxDelayMs?: number,
+  jitterRatio?: number,
+  random: () => number = Math.random,
+): number {
+  const base = normalizePositiveMsOption(baseDelayMs, DEFAULT_PROXY_RETRY_BASE_DELAY_MS);
+  const max = Math.max(base, normalizePositiveMsOption(maxDelayMs, DEFAULT_PROXY_RETRY_MAX_DELAY_MS));
+  const exp = Math.min(max, base * Math.pow(2, Math.max(0, attempt - 1)));
+  const ratio = normalizeJitterRatioOption(jitterRatio);
+  if (ratio <= 0) return Math.round(exp);
+  const jitter = exp * ratio * (random() * 2 - 1);
+  return Math.max(0, Math.round(exp + jitter));
+}
+
+/** 计算事件提前唤醒退避等待的最小等待（非法 base/配置均回退安全默认） */
+export function computeProxyRetryMinWakeDelayMs(baseDelayMs?: number, minWakeDelayMs?: number): number {
+  const base = normalizePositiveMsOption(baseDelayMs, DEFAULT_PROXY_RETRY_BASE_DELAY_MS);
+  return normalizeNonNegativeMsOption(minWakeDelayMs, Math.max(base, DEFAULT_PROXY_RETRY_MIN_WAKE_DELAY_MS));
+}
+
+/** 计算启动期探测轮询延迟；probeBackoffMaxMs=0/负/NaN/Infinity 均回退默认上限 */
+export function computeStartupProbePollDelay(
+  attempt: number,
+  pollMs: number,
+  probeBackoffMaxMs?: number,
+): number {
+  const base = normalizePositiveMsOption(pollMs, 1);
+  // probeBackoffMaxMs 统一按整数毫秒 1..600000 校验；非法/缺省回退既有默认上限公式
+  const configuredMax = normalizePositiveMsOption(probeBackoffMaxMs, 0);
+  const max = configuredMax > 0
+    ? Math.max(base, configuredMax)
+    : Math.max(base, Math.min(2000, base * 16));
+  const exp = base * Math.pow(2, Math.min(Math.max(0, attempt), 16));
+  return Math.min(max, exp);
+}
 /**
  * 崩溃自愈 Cookie 复用的宽限重试次数：多窗口同时冷启动时，赢家（另一窗口的 dsh）
  * 绑定端口后约 1 秒内才把会话 Cookie 持久化并同步到本窗口，输家（EADDRINUSE 崩溃方）
@@ -547,12 +655,39 @@ export class ServiceManager {
   private proxy: DshProxyLike | null = null;
   /** 代理对应的令牌（重建判据：令牌/端口变化时重启代理并重新交换） */
   private proxyKey: string | null = null;
+  /** 当前代理绑定的访问令牌（setToken 热更新时同步刷新；Cookie 复用代理为 null） */
+  private proxyToken: string | null = null;
+  /**
+   * 最近一次 stopProxy 的原因与对应代次：disconnectEmbed 主动断开允许「就绪但无代理」，
+   * 其余取消原因不得在凭据非空时无代理就绪（应置可重试失败快照）。
+   */
+  private proxyStopKind: 'disconnect' | 'other' | null = null;
+  private proxyStopGeneration = -1;
   /**
    * 代理代次：stopProxy 每次递增；ensureProxy 在 await proxy.start() 前记录，
    * 完成时代次已变（期间被 stopProxy/新一轮重建接管）则丢弃本次实例并停止它，
    * 消除 ensureProxy 与 stopProxy 的竞态（否则慢启动的代理会在 stop 之后被挂回 this.proxy）。
    */
   private proxyGeneration = 0;
+  /** ensureProxy 单飞（同一 key 与代次的并发调用复用同一 Promise） */
+  private proxyEnsureInFlight: { key: string; promise: Promise<ProxyEnsureResult> } | null = null;
+  /** 最近一次成功持久化的会话 Cookie（按 authority 记忆，回调重复通知时去重防循环写盘） */
+  private lastPersistedCookie: { authority: string; cookie: string } | null = null;
+  /** ensureProxy 退避等待的定时器/唤醒回调与剩余时长（stopProxy/取消时清理，保证不复活） */
+  private proxyRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private proxyRetryWakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private proxyRetryFinish: ((completed: boolean) => void) | null = null;
+  private proxyRetryRemainingMs = 0;
+  private proxyRetryStartedAt = 0;
+  /** 最近一次 ensureProxy 周期的尝试次数与最近错误（诊断用） */
+  private proxyRetryAttempts = 0;
+  private proxyLastError: string | null = null;
+  /** deadline 到期错误/占位日志只打一次 */
+  private proxyDeadlineLogged = false;
+  /** 探针已显示 DSH 就绪（dsh / dsh-unauthenticated）：未就绪前不启动连续长耗时 exchange 重试 */
+  private dshProbeReady = false;
+  /** 已捕获令牌但探针尚未显示 DSH 就绪：暂存触发意图，待探针就绪事件启动 ensureProxy */
+  private pendingProxyTrigger = false;
   /** 配置中设定的原始端口（不含运行时 fallback），reconfigure 用来判定端口是否真正变更 */
   private originalPort: number;
   private disposed = false;
@@ -836,6 +971,7 @@ export class ServiceManager {
     let lastResult: ProbeResult = 'down';
     this.deps.log(`[process] 手动重连：自启子进程仍存活但未就绪，开始有界等待（预算 ${budgetMs}ms，单次探测超时 ${this.startupProbeTimeout()}ms，轮询 ${this.opts.pollMs}ms）`);
     this.set({ state: 'waiting', error: null });
+    let pollAttempt = 0;
     for (;;) {
       if (this.disposed) return this.getSnapshot();
       if (this.stopRequested) return this.getSnapshot();
@@ -853,6 +989,7 @@ export class ServiceManager {
       }
       lastResult = await this.probeTarget(this.startupProbeTimeout());
       this.deps.log(`[process] 等待子进程就绪探测 ${this.opts.host}:${this.opts.port} → ${lastResult}`);
+      this.onProbeReadyObserved(lastResult);
       if (this.disposed) return this.getSnapshot();
       if (this.stopRequested) return this.getSnapshot();
       if (lastResult === 'dsh') {
@@ -869,15 +1006,46 @@ export class ServiceManager {
         if (this.stopRequested) return this.getSnapshot();
         return this.doStart();
       }
+      const waitMs = Math.min(this.startupProbePollDelay(pollAttempt), Math.max(0, deadline - Date.now()));
+      pollAttempt += 1;
+      if (waitMs <= 0) continue;
       await new Promise<void>((resolve) => {
         this.reconnectWaitResolve = resolve;
         this.reconnectWaitTimer = setTimeout(() => {
           this.reconnectWaitTimer = null;
           this.reconnectWaitResolve = null;
           resolve();
-        }, this.opts.pollMs);
+        }, waitMs);
         this.reconnectWaitTimer.unref?.();
       });
+    }
+  }
+
+  /**
+   * 启动期探测轮询延迟（指数退避）：保留 pollMs 作为基础间隔，避免固定 500ms 高频探测；
+   * 默认上限 max(pollMs, min(2000, pollMs*16))，单测注入更小 pollMs 时上限随比例缩放。
+   */
+  private startupProbePollDelay(attempt: number): number {
+    return computeStartupProbePollDelay(attempt, this.opts.pollMs, this.opts.probeBackoffMaxMs);
+  }
+
+  /** 探针显示 DSH 就绪（dsh / dsh-unauthenticated）：唤醒退避中的 ensureProxy 并补触发暂存请求 */
+  private onProbeReadyObserved(result: ProbeResult): void {
+    if (result !== 'dsh' && result !== 'dsh-unauthenticated') return;
+    this.dshProbeReady = true;
+    this.wakeProxyRetry();
+    const hasCredentials = this.authToken !== null || this.sessionCookie !== null;
+    if (!hasCredentials) return;
+    const stateAllowsTrigger = this.snapshot.state === 'waiting' || this.snapshot.state === 'ready';
+    if (this.pendingProxyTrigger || stateAllowsTrigger) {
+      this.pendingProxyTrigger = false;
+      void this.ensureProxy()
+        .then(() => {
+          if (this.snapshot.state === 'ready') {
+            this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+          }
+        })
+        .catch((err) => this.deps.log(`[proxy] 探针触发代理就绪失败: ${String(err)}`));
     }
   }
 
@@ -932,8 +1100,9 @@ export class ServiceManager {
    * stop() 保持纯脱钩语义，绝不弹窗（deactivate/窗口关闭等程序化路径依赖这一点）。
    */
   async stop(): Promise<void> {
-    await this.pruneDeadUsers();
+    // 首条同步置位：并发 enterReady 的 publishOwnerPid/registerSelf await 期间也能立即感知停止
     this.stopRequested = true;
+    await this.pruneDeadUsers();
     if (this.child) {
       await this.stopOwned();
     } else {
@@ -949,6 +1118,8 @@ export class ServiceManager {
   private async detachReused(): Promise<void> {
     await this.unregisterSelf(); // 停止使用：从使用者注册表注销本窗口
     this.sessionCookie = null;
+    this.dshProbeReady = false;
+    this.pendingProxyTrigger = false;
     await this.stopProxy(); // 复用外部服务也可能有代理（理论罕见，防泄漏）
     this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
   }
@@ -1298,7 +1469,7 @@ export class ServiceManager {
    * 幂等：代理未在运行时为空操作；已就绪的 url/owned 快照字段保持不变。
    */
   async disconnectEmbed(): Promise<void> {
-    await this.stopProxy();
+    await this.stopProxy('disconnect');
     if (this.snapshot.embedUrl !== null) {
       // 仅清嵌入地址，状态仍为 ready（与"服务停止"的 idle 语义区分）
       this.set({ embedUrl: null });
@@ -1315,15 +1486,18 @@ export class ServiceManager {
    * 不触碰子进程所有权与退出钩子。
    */
   async ensureEmbed(): Promise<void> {
-    await this.ensureProxy();
+    const result = await this.ensureProxy();
+    if (this.disposed || this.stopRequested) return;
     if (this.snapshot.state === 'ready') {
-      this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+      this.set({ url: this.url(), embedUrl: result === 'ready' ? this.proxy?.url ?? null : null });
     }
   }
 
   /** 停掉自启子进程并回到 idle（顺带注销使用者登记；restart 先经此注销、就绪再登记） */
   private async stopOwned(): Promise<void> {
     await this.unregisterSelf(); // 停止使用：从使用者注册表注销本窗口
+    this.dshProbeReady = false;
+    this.pendingProxyTrigger = false;
     await this.stopProxy(); // 代理随令牌一起销毁
     if (!this.child) {
       this.set({ state: 'idle', url: null, embedUrl: null, owned: false, error: null });
@@ -1347,10 +1521,92 @@ export class ServiceManager {
    * 进入就绪（所有就绪路径共用的收尾）：广播 ready 快照 →（自启路径）发布跨窗口 owner pid →
    * 登记本窗口为服务使用者（注册表）。不启动周期健康探测——就绪后不再自动断开。
    */
-  private async enterReady(owned: boolean, publishChildPid?: number): Promise<void> {
+  private async enterReady(owned: boolean, publishChildPid?: number): Promise<boolean> {
+    // 取消/退出竞态守卫：stop/dispose 后绝不发布 ready、owner pid 或登记使用者
+    if (this.disposed || this.stopRequested) return false;
     this.set({ state: 'ready', url: this.url(), embedUrl: this.proxy?.url ?? null, owned });
-    if (publishChildPid !== undefined) await this.publishOwnerPid(publishChildPid);
+    if (publishChildPid !== undefined) {
+      await this.publishOwnerPid(publishChildPid);
+      if (this.disposed || this.stopRequested) {
+        // 发布 await 期间被并发 stop/dispose：立即回收刚写入的 owner 记录，防残留
+        await this.clearOwnerPidIfMine(publishChildPid);
+        return false;
+      }
+    }
+    if (this.disposed || this.stopRequested) {
+      if (publishChildPid !== undefined) await this.clearOwnerPidIfMine(publishChildPid);
+      return false;
+    }
     await this.registerSelf();
+    if (this.disposed || this.stopRequested) {
+      // 登记 await 期间被并发 stop/dispose：撤销登记并确保 owner 记录一并清理
+      await this.unregisterSelf();
+      if (publishChildPid !== undefined) await this.clearOwnerPidIfMine(publishChildPid);
+      return false;
+    }
+    return true;
+  }
+
+  /** 代理就绪失败/被取消（非 stop 路径）时置可重试失败快照 */
+  private setProxyFailedSnapshot(): ServiceSnapshot {
+    const seconds = Math.max(1, Math.round(this.proxyReadyTimeoutMs() / 1000));
+    this.set({
+      state: 'failed',
+      error: 'err.proxyFailed',
+      errorVars: { seconds },
+      url: null,
+      embedUrl: null,
+      owned: false,
+    });
+    return this.getSnapshot();
+  }
+
+  /**
+   * 就绪前等待代理：仅在 ready/none/（主动 disconnectEmbed 导致的 superseded）才允许继续 ready；
+   * 旧轮次被新一轮 ensureProxy（令牌轮换/传输方式变化）取代时跟随当前 in-flight 轮次重查；
+   * 凭据非空却无代理（非 disconnectEmbed）置可重试失败快照；stop 路径保持 idle。
+   */
+  private async ensureProxyForReady(): Promise<ProxyEnsureResult> {
+    let result = await this.ensureProxy();
+    // 被新一轮 ensureProxy 取代（superseded）或代次切换后暂无代理但仍有新一轮在途：跟随重查
+    for (let follow = 0; follow < 5; follow++) {
+      if (this.stopRequested) return 'cancelled';
+      const hasCredentials = this.authToken !== null || this.sessionCookie !== null;
+      const needsFollow = result === 'superseded'
+        || ((result === 'ready' || result === 'none') && hasCredentials && !this.proxy && this.proxyEnsureInFlight !== null);
+      if (!needsFollow) break;
+      const inFlight = this.proxyEnsureInFlight;
+      if (!inFlight) break;
+      result = await inFlight.promise;
+    }
+    if (this.stopRequested) return 'cancelled';
+    const disconnectedByUser = this.proxyStopKind === 'disconnect'
+      && this.proxyStopGeneration === this.proxyGeneration;
+    if (result === 'superseded') {
+      if (disconnectedByUser) return 'superseded';
+      // 凭据非空但代理被非断开原因取消/清空：置可重试失败快照，绝不以无代理状态进入 ready
+      if (this.authToken !== null || this.sessionCookie !== null) {
+        this.setProxyFailedSnapshot();
+        return 'failed';
+      }
+      if (this.disposed) {
+        this.setProxyFailedSnapshot();
+        return 'failed';
+      }
+      return 'cancelled';
+    }
+    if (result === 'ready' || result === 'none') {
+      if ((this.authToken !== null || this.sessionCookie !== null) && !this.proxy) {
+        // 凭据非空却无代理（如返回后被 disconnectEmbed 停止）：仅主动断开允许无代理就绪
+        if (disconnectedByUser) return 'superseded';
+        this.setProxyFailedSnapshot();
+        return 'failed';
+      }
+      return result;
+    }
+    // 其余（failed/cancelled）：非 stop 路径置可重试失败快照（与旧行为一致；stop 已在上方返回）
+    this.setProxyFailedSnapshot();
+    return 'failed';
   }
 
   /**
@@ -1387,6 +1643,7 @@ export class ServiceManager {
         probe = await this.probeTarget(this.startupProbeTimeout());
         this.deps.log(`[process] 初始探测 ${this.opts.host}:${this.opts.port} → ${probe}（令牌：${this.authToken ? '自启实例令牌' : this.opts.externalToken ? 'externalToken' : '无'}）`);
       }
+      this.onProbeReadyObserved(probe);
       if (probe === 'foreign' && this.opts.autoStart) {
         // 启动中的 DSH 会短暂表现为 foreign（带令牌探测收到无 dsh 标记的 401）：
         // 回退换端口前短间隔复探确认，命中 dsh/dsh-unauthenticated 则保留当前端口继续处理。
@@ -1417,7 +1674,20 @@ export class ServiceManager {
         const token = this.authToken ?? this.opts.externalToken ?? null;
         this.authToken = token;
         if (token) this.sessionCookie = null; // 令牌复用：会话走令牌交换，不再使用旧 Cookie；Cookie 复用则保留供代理预置
-        await this.ensureProxy(); // 外部实例同样需要面板嵌入代理（webview 无 Cookie）
+        const childBefore = this.child;
+        const proxyOutcome = await this.ensureProxyForReady(); // 外部实例同样需要面板嵌入代理（webview 无 Cookie）
+        if (proxyOutcome !== 'ready' && proxyOutcome !== 'none' && proxyOutcome !== 'superseded') {
+          return this.getSnapshot(); // stop 后保持 idle；失败/退出置 failed，不得继续 ready/登记
+        }
+        if (this.disposed || this.stopRequested) return this.getSnapshot();
+        if (childBefore !== null && this.child !== childBefore) {
+          this.set({ state: 'failed', error: 'err.startCrashed' });
+          return this.getSnapshot();
+        }
+        if (proxyOutcome === 'ready' && (this.authToken !== null || this.sessionCookie !== null) && !this.proxy) {
+          this.setProxyFailedSnapshot();
+          return this.getSnapshot();
+        }
         // 手动重连等场景下本窗口自启的子进程可能仍存活：保持 owned=true 并重新发布 owner pid
         const stillOwned = this.child !== null;
         await this.enterReady(stillOwned, stillOwned ? this.child?.pid : undefined);
@@ -1543,6 +1813,8 @@ export class ServiceManager {
     this.childStderr = ''; // 新一轮启动重置 stderr 缓冲（供 --no-open 崩溃识别）
     this.childStdout = ''; // 新一轮启动重置 stdout 缓冲（供访问令牌解析）
     this.authToken = null; // 新进程的令牌未知：先按旧版（无令牌）探测，等到 URL 行后更新
+    this.dshProbeReady = false; // 新进程尚未经探针确认就绪：未就绪前不做连续长耗时 exchange
+    this.pendingProxyTrigger = false;
     // 记录实际执行的启动命令（含解析出的 node 路径与全部参数），供问题排查对照环境差异
     const lastStart = this.deps.processRunner.lastStart;
     if (lastStart) {
@@ -1604,10 +1876,35 @@ export class ServiceManager {
         // 启动行已打印即已绑定端口，先行落盘可覆盖「捕获后、就绪前宿主又被回收」的窗口；
         // 就绪路径的幂等写为主写入点（两处互不冲突，同值时 save 跳过）
         void this.rememberLastToken(token);
-        if (this.proxy && this.proxyKey === `${token}@${this.opts.host}:${this.opts.port}`) {
-          void this.proxy.setToken?.(token).catch((err) =>
-            this.deps.log(`[proxy] 令牌刷新失败: ${String(err)}`),
-          );
+        const existingProxy = this.proxy;
+        if (existingProxy && this.isTokenProxyKeyForTarget(this.proxyKey) && typeof existingProxy.setToken === 'function') {
+          // 同一目标/传输方式下令牌轮换：优先 setToken 热更新（保持代理监听端口稳定），
+          // 成功后同步 proxyKey；失败则回退 ensureProxy 重建旧代理。
+          void (async () => {
+            // 同步把当前代理绑定令牌切到新值：setToken/并发 401 触发的 Cookie 刷新回调按新绑定校验并持久化
+            this.proxyToken = token;
+            try {
+              await existingProxy.setToken!(token);
+              if (this.proxy !== existingProxy || this.disposed || this.stopRequested) return;
+              if (this.authToken !== token) return;
+              this.proxyKey = this.proxyKeyFor(token);
+              const session = existingProxy.sessionCookie;
+              if (typeof session === 'string' && session) await this.persistSessionCookie(session);
+              if (this.proxy !== existingProxy || this.disposed || this.stopRequested) return;
+              if (this.snapshot.state === 'ready') {
+                this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+              }
+            } catch (err) {
+              this.deps.log(`[proxy] 令牌刷新失败: ${String(err)}`);
+              if (this.proxy !== existingProxy || this.disposed || this.stopRequested) return;
+              if (this.authToken !== token) return;
+              await this.ensureProxy();
+              if (this.disposed || this.stopRequested) return;
+              if (this.snapshot.state === 'ready') {
+                this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+              }
+            }
+          })();
         } else {
           void (async () => {
             // bridge 重启窗口：新 dsh 打印令牌行时鉴权页/BOOT 仍在初始化，立即交换会得到
@@ -1622,9 +1919,16 @@ export class ServiceManager {
             }
             if (this.disposed || this.stopRequested) return;
             if (this.authToken !== token) return;
-            await this.ensureProxy();
+            if (!this.dshProbeReady && this.snapshot.state !== 'ready') {
+              // 探针未显示 DSH 就绪前不做连续长耗时 exchange：记录触发意图，待探针就绪事件触发；
+              // 保留宽限后的一次有界首试（吸收重启窗口瞬态，失败后由探针就绪事件接管重试）。
+              this.pendingProxyTrigger = true;
+              this.deps.log('[proxy] 已捕获令牌但探针尚未显示 DSH 就绪，先做一次有界首试并等待探针就绪接管');
+            }
+            const outcome = await this.ensureProxy();
+            if (this.disposed || this.stopRequested) return;
             if (this.snapshot.state === 'ready') {
-              this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+              this.set({ url: this.url(), embedUrl: outcome === 'ready' ? this.proxy?.url ?? null : null });
             }
           })();
         }
@@ -1648,6 +1952,7 @@ export class ServiceManager {
     // 续期累计总上限：默认 120s → 最多累计 180s；注入更小/更大的 startTimeoutMs 时按比例封顶
     const renewTotalCapMs = Math.max(startTimeoutMs, Math.min(startTimeoutMs * 2, DEFAULT_START_RENEW_TOTAL_CAP_MS));
     let timeoutRenewed = false;
+    let probePollAttempt = 0;
     for (;;) {
       if (spawnFailed) return this.getSnapshot(); // 已置为 failed（err.dshNotFound）
       if (this.stopRequested) return this.getSnapshot(); // 等待阶段被叫停（先于 childExited 判定）
@@ -1724,11 +2029,32 @@ export class ServiceManager {
         return this.getSnapshot();
       }
       const result = await this.deps.probeService(this.opts.host, this.opts.port, this.startupProbeTimeout(), this.authToken ?? undefined);
+      this.onProbeReadyObserved(result);
       if (result === 'dsh') {
-        // 就绪前先确保面板嵌入代理就绪（新版 dsh 需代理注入会话 Cookie；失败则回退直连并记日志）
-        await this.ensureProxy();
+        // 就绪前先确保面板嵌入代理就绪（新版 dsh 需代理注入会话 Cookie）
+        const proxyOutcome = await this.ensureProxyForReady();
+        if (this.disposed || this.stopRequested) return this.getSnapshot();
+        if (childExited || this.child !== child) {
+          // 等待代理期间子进程已退出/被替换：绝不把本窗口置 ready 或重新登记/发布 pid
+          if (this.snapshot.state !== 'idle') this.set({ state: 'failed', error: 'err.startCrashed' });
+          return this.getSnapshot();
+        }
+        if (proxyOutcome !== 'ready' && proxyOutcome !== 'none' && proxyOutcome !== 'superseded') {
+          return this.getSnapshot(); // ensureProxyForReady 已写入可重试失败快照（或 stop 的 idle）
+        }
+        if ((this.authToken !== null || this.sessionCookie !== null)
+          && proxyOutcome !== 'superseded' && !this.proxy) {
+          this.setProxyFailedSnapshot();
+          return this.getSnapshot();
+        }
         // 进入就绪并发布跨窗口 owner pid（供复用窗口识别归属/强停）+ 登记本窗口为使用者
         if (this.authToken) await this.rememberLastToken(this.authToken);
+        if (this.disposed || this.stopRequested || childExited || this.child !== child) {
+          if (this.snapshot.state !== 'idle' && this.snapshot.state !== 'failed') {
+            this.set({ state: 'failed', error: 'err.startCrashed' });
+          }
+          return this.getSnapshot();
+        }
         await this.enterReady(true, child.pid);
         return this.getSnapshot();
       }
@@ -1752,7 +2078,9 @@ export class ServiceManager {
         });
         return this.getSnapshot();
       }
-      await new Promise((r) => setTimeout(r, this.opts.pollMs));
+      const waitMs = Math.min(this.startupProbePollDelay(probePollAttempt), Math.max(0, deadline - Date.now()));
+      probePollAttempt += 1;
+      if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
     }
   }
 
@@ -1798,7 +2126,14 @@ export class ServiceManager {
     this.deps.log(`[process] 以持久化会话 Cookie 复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
     this.sessionCookie = cookie;
     this.authToken = null; // 无令牌复用：探测/代理均走 Cookie 会话
-    await this.ensureProxy();
+    const proxyOutcome = await this.ensureProxyForReady();
+    if (proxyOutcome === 'cancelled') return false; // stop 路径：调用方保持 idle，不得 ready/登记
+    if (proxyOutcome === 'failed') return true; // 已写入可重试失败快照：终止本次启动流程
+    if (this.disposed || this.stopRequested) return false;
+    if (proxyOutcome === 'ready' && !this.proxy) {
+      this.setProxyFailedSnapshot();
+      return true;
+    }
     await this.enterReady(false); // 复用就绪：登记本窗口为使用者
     return true;
   }
@@ -1859,8 +2194,15 @@ export class ServiceManager {
         if (result === 'dsh') {
           this.authToken = decision.token; // 复用外来实例：令牌来自用户输入（已验证有效）
           this.sessionCookie = null; // 令牌复用：会话走令牌交换
-          await this.ensureProxy();
+          const proxyOutcome = await this.ensureProxyForReady();
+          if (this.disposed || this.stopRequested) return { outcome: 'stopped' };
+          if (proxyOutcome === 'cancelled' || proxyOutcome === 'failed'
+            || (proxyOutcome === 'ready' && !this.proxy)) {
+            if (proxyOutcome === 'ready' && !this.proxy) this.setProxyFailedSnapshot();
+            return { outcome: 'stopped' }; // 保持 stop/失败快照，不 rememberLastToken/不写 externalToken
+          }
           await this.enterReady(false); // 复用就绪：登记本窗口为使用者
+          if (this.disposed || this.stopRequested) return { outcome: 'stopped' };
           await this.rememberLastToken(decision.token);
           this.deps.log(`[process] 以用户提供的令牌复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
           // 持久化 dsh.externalToken（尽力而为：失败仅记日志，不影响本次会话）
@@ -1889,13 +2231,16 @@ export class ServiceManager {
     throw new Error(`Unhandled PortConflictDecision.kind: ${x as string}`);
   }
 
-  /** 持久化会话 Cookie（尽力而为：失败仅记日志，不影响启动流程） */
+  /** 持久化会话 Cookie（尽力而为：失败仅记日志，不影响启动流程；同 authority 同值去重防回调循环写盘） */
   private async persistSessionCookie(cookie: string): Promise<void> {
     const store = this.deps.cookieStore;
     if (!store) return;
+    const authority = `${this.opts.host}:${this.opts.port}`;
+    if (this.lastPersistedCookie?.authority === authority && this.lastPersistedCookie.cookie === cookie) return;
     try {
       await store.save(this.opts.host, this.opts.port, cookie);
-      this.deps.log(`[proxy] 会话 Cookie 已持久化（${this.opts.host}:${this.opts.port}，可供其他窗口/下次会话复用）`);
+      this.lastPersistedCookie = { authority, cookie };
+      this.deps.log(`[proxy] 会话 Cookie 已持久化（${authority}，可供其他窗口/下次会话复用）`);
     } catch (err) {
       this.deps.log(`[proxy] 会话 Cookie 持久化失败: ${String(err)}`);
     }
@@ -1905,9 +2250,11 @@ export class ServiceManager {
   private async forgetSessionCookie(): Promise<void> {
     const store = this.deps.cookieStore;
     if (!store) return;
+    const authority = `${this.opts.host}:${this.opts.port}`;
     try {
       await store.clear(this.opts.host, this.opts.port);
-      this.deps.log(`[proxy] 已清除持久化会话 Cookie（${this.opts.host}:${this.opts.port}）`);
+      if (this.lastPersistedCookie?.authority === authority) this.lastPersistedCookie = null;
+      this.deps.log(`[proxy] 已清除持久化会话 Cookie（${authority}）`);
     } catch (err) {
       this.deps.log(`[proxy] 清除持久化会话 Cookie 失败: ${String(err)}`);
     }
@@ -2008,7 +2355,14 @@ export class ServiceManager {
     this.deps.log(`[process] 以最后一次启动令牌复用 ${this.opts.host}:${this.opts.port} 上已有的 dsh 实例`);
     this.authToken = token;
     this.sessionCookie = null;
-    await this.ensureProxy();
+    const proxyOutcome = await this.ensureProxyForReady();
+    if (proxyOutcome === 'cancelled') return false; // stop/dispose/退出：不得 ready/登记
+    if (proxyOutcome === 'failed') return true; // 已写入可重试失败快照：终止本次启动流程
+    if (this.disposed || this.stopRequested) return false;
+    if (proxyOutcome === 'ready' && !this.proxy) {
+      this.setProxyFailedSnapshot();
+      return true;
+    }
     // 保持与主复用分支一致的 ownership 语义：本窗口子进程仍存活时不得误标 owned=false
     const stillOwned = this.child !== null;
     await this.enterReady(stillOwned, stillOwned ? this.child?.pid : undefined);
@@ -2261,6 +2615,8 @@ export class ServiceManager {
     this.child = null;
     this.authToken = null; // 子进程退出，其访问令牌随之失效
     this.sessionCookie = null; // 防御性清空（自启实例不走 Cookie 会话）
+    this.dshProbeReady = false;
+    this.pendingProxyTrigger = false;
     void this.stopProxy(); // 代理随令牌一起销毁
     void this.clearOwnerPidIfMine(child.pid); // 子进程意外退出（含被其他窗口强停）：清跨窗口 owner 记录
     if (this.snapshot.state === 'ready') {
@@ -2268,90 +2624,351 @@ export class ServiceManager {
     }
   }
 
+  /** 代理重试连接窗口（毫秒，默认 60s；整数 1..3600000，窗口内不提前停试） */
+  private proxyReadyTimeoutMs(): number {
+    return normalizePositiveMsOption(this.opts.proxyReadyTimeoutMs, DEFAULT_PROXY_READY_TIMEOUT_MS, MAX_PROXY_READY_TIMEOUT_MS);
+  }
+
+  /** 单次令牌交换超时（毫秒，默认 5000；整数 1..600000） */
+  private proxyExchangeTimeoutMs(): number {
+    return normalizePositiveMsOption(this.opts.proxyExchangeTimeoutMs, DEFAULT_PROXY_EXCHANGE_TIMEOUT_MS);
+  }
+
+  /** 指数退避延迟：base * 2^(attempt-1) 封顶 max，叠加有界抖动（ratio=0 时确定） */
+  private proxyRetryDelay(attempt: number): number {
+    return computeProxyRetryDelayMs(
+      attempt,
+      this.opts.proxyRetryBaseDelayMs,
+      this.opts.proxyRetryMaxDelayMs,
+      this.opts.proxyRetryJitterRatio,
+    );
+  }
+
+  /** 事件提前唤醒退避等待的最小等待（毫秒） */
+  private proxyRetryMinWakeDelayMs(): number {
+    return computeProxyRetryMinWakeDelayMs(this.opts.proxyRetryBaseDelayMs, this.opts.proxyRetryMinWakeDelayMs);
+  }
+
+  /** 代理重试诊断信息（最近尝试次数与最近错误） */
+  getProxyRetryDiagnostics(): { attempts: number; lastError: string | null } {
+    return { attempts: this.proxyRetryAttempts, lastError: this.proxyLastError };
+  }
+
+  /** 等待退避延迟；返回 true=正常到期，false=被 stopProxy/取消/代次变化中止 */
+  private waitProxyRetryDelay(delayMs: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+      const startedAt = Date.now();
+      let settled = false;
+      const finish = (completed: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (this.proxyRetryTimer) {
+          clearTimeout(this.proxyRetryTimer);
+          this.proxyRetryTimer = null;
+        }
+        if (this.proxyRetryWakeTimer) {
+          clearTimeout(this.proxyRetryWakeTimer);
+          this.proxyRetryWakeTimer = null;
+        }
+        if (this.proxyRetryFinish === finish) this.proxyRetryFinish = null;
+        this.proxyRetryRemainingMs = 0;
+        resolve(completed);
+      };
+      this.proxyRetryFinish = finish;
+      this.proxyRetryRemainingMs = delayMs;
+      this.proxyRetryStartedAt = startedAt;
+      this.proxyRetryTimer = setTimeout(() => finish(true), delayMs);
+      this.proxyRetryTimer.unref?.();
+    });
+  }
+
+  /** 取消 pending 的退避等待（stopProxy/断连/取消/代次变化）：等待方收到 false 并退出，不复活 */
+  private cancelProxyRetryWait(): void {
+    const finish = this.proxyRetryFinish;
+    if (finish) finish(false);
+  }
+
+  /** 事件提前唤醒退避等待：不早于最小等待触发，避免事件密集时高频重试 */
+  private wakeProxyRetry(): void {
+    const finish = this.proxyRetryFinish;
+    if (!finish) return;
+    if (this.proxyRetryWakeTimer) return; // 已在唤醒等待中
+    const elapsed = Math.max(0, Date.now() - this.proxyRetryStartedAt);
+    const remaining = Math.max(0, this.proxyRetryRemainingMs - elapsed);
+    const delay = Math.min(remaining, this.proxyRetryMinWakeDelayMs());
+    if (this.proxyRetryTimer) {
+      clearTimeout(this.proxyRetryTimer);
+      this.proxyRetryTimer = null;
+    }
+    if (delay <= 0) {
+      finish(true);
+      return;
+    }
+    this.proxyRetryWakeTimer = setTimeout(() => {
+      this.proxyRetryWakeTimer = null;
+      this.proxyRetryRemainingMs = 0;
+      finish(true);
+    }, delay);
+    this.proxyRetryWakeTimer.unref?.();
+  }
+
+  private async stopProxyInstance(proxy: DshProxyLike | null): Promise<void> {
+    if (!proxy) return;
+    try {
+      await proxy.stop();
+    } catch (err) {
+      this.deps.log(`[proxy] 停止代理失败: ${String(err)}`);
+    }
+  }
+
+  /** 统一生成代理 key（含令牌或 cookie 标识、目标 authority 与 WebSocket 传输方式） */
+  private proxyKeyFor(token: string | null): string {
+    return (token
+      ? `${token}@${this.opts.host}:${this.opts.port}`
+      : `cookie@${this.opts.host}:${this.opts.port}`) + `@ws=${this.opts.wsTransport ?? 'auto'}`;
+  }
+
+  /** 判断既有 proxyKey 是否对应同一目标与传输方式的令牌型代理（用于 setToken 热更新） */
+  private isTokenProxyKeyForTarget(key: string | null): boolean {
+    if (key === null) return false;
+    const suffix = `@${this.opts.host}:${this.opts.port}@ws=${this.opts.wsTransport ?? 'auto'}`;
+    return key !== `cookie${suffix}` && key.endsWith(suffix);
+  }
+
+  /** 取消/失效路径结果归类：stop/dispose 优先于代次变化，避免把停止误判为可继续 */
+  private classifyProxyCancel(token: string | null, cookie: string | null, generation: number): ProxyEnsureResult {
+    if (this.disposed || this.stopRequested) return 'cancelled';
+    if (this.proxyGeneration !== generation) return 'superseded';
+    if (this.authToken !== token || this.sessionCookie !== cookie) return 'cancelled';
+    return 'cancelled';
+  }
+
   /**
-   * 确保面板嵌入代理就绪（幂等）：令牌/端口未变时复用，否则重建并重新交换会话 Cookie。
+   * 确保面板嵌入代理就绪（幂等 + single-flight）：令牌/端口未变时复用，否则重建并重新交换会话 Cookie。
    * 新版 dsh 的 SameSite=Strict 会话 Cookie 在 VS Code webview（跨站子框架）中无法回传，
-   * 面板必须经代理访问；旧版 dsh（无令牌）不需要代理，直接返回。
+   * 面板必须经代理访问；旧版 dsh（无令牌）不需要代理，返回 'none'（调用方可照常就绪）。
    * 复用外来实例（无令牌但有会话 Cookie）时代理以预置 Cookie 启动，跳过令牌交换。
-   * 令牌交换成功后把会话 Cookie 持久化（同 authority 的 Cookie 跨 dsh 重启/跨窗口有效，
-   * 其他窗口/下次会话无令牌也能据此复用该实例）。
-   * 代理启动失败时重试最多 PROXY_RETRY_ATTEMPTS 次（dsh 可能尚未完全就绪导致交换失败），
-   * 全部失败则记录日志，面板将显示"正在连接"占位页而非 401 白屏。
+   * 令牌交换成功后把会话 Cookie 持久化；代理后续 401 自动刷新时通过 onCookieRefreshed 回调补写。
+   * 失败时在连接窗口（默认 60s）内持续指数退避重试，窗口截止后返回 'failed'；
+   * stopProxy/断连/取消会取消 pending timer 且完成后不复活（返回 'cancelled'/'superseded'）。
    */
-  private async ensureProxy(): Promise<void> {
+  private ensureProxy(): Promise<ProxyEnsureResult> {
     const token = this.authToken;
     const cookie = this.sessionCookie;
     if (!token && !cookie) {
       this.deps.log('[proxy] 令牌未解析到（新版 dsh 启动行尚未输出）或旧版无令牌，跳过建代理');
-      return;
+      return Promise.resolve('none');
     }
     // key 含令牌或 Cookie 会话标记，以及 WebSocket 传输方式：任一变化时重建代理。
     // 传输方式决定注入到页面的 window.__DSH_WS_TRANSPORT__，旧代理无法在中途改变（需重载面板生效）。
-    const key = (token
-      ? `${token}@${this.opts.host}:${this.opts.port}`
-      : `cookie@${this.opts.host}:${this.opts.port}`) + `@ws=${this.opts.wsTransport ?? 'auto'}`;
-    if (this.proxy && this.proxyKey === key) return;
-    await this.stopProxy();
-    // 记录本轮代次：await proxy.start() 期间若 stopProxy 被调用（停止/重启/意外退出），
-    // 代次变化 → 本次启动完成的实例不再挂回 this.proxy（否则会在 stop 之后复活悬挂代理）。
+    const key = this.proxyKeyFor(token);
+    if (this.proxy && this.proxyKey === key) return Promise.resolve('ready');
+    if (this.proxyEnsureInFlight && this.proxyEnsureInFlight.key === key) {
+      return this.proxyEnsureInFlight.promise;
+    }
+    // 代次在创建 Promise 前同步递增：旧轮次立即作废，旧 pending timer 取消
+    this.cancelProxyRetryWait();
+    this.proxyGeneration += 1;
+    this.proxyStopKind = null;
+    this.proxyStopGeneration = -1;
     const generation = this.proxyGeneration;
+    const oldProxy = this.proxy;
+    this.proxy = null;
+    this.proxyKey = null;
+    this.proxyToken = null;
+    this.proxyRetryAttempts = 0;
+    this.proxyLastError = null;
+    this.proxyDeadlineLogged = false;
+    const promise = this.runEnsureProxy(key, token, cookie, generation, oldProxy);
+    this.proxyEnsureInFlight = { key, promise };
+    void promise.finally(() => {
+      if (this.proxyEnsureInFlight?.promise === promise) this.proxyEnsureInFlight = null;
+    });
+    return promise;
+  }
+
+  private async runEnsureProxy(
+    key: string,
+    token: string | null,
+    cookie: string | null,
+    generation: number,
+    oldProxy: DshProxyLike | null,
+  ): Promise<ProxyEnsureResult> {
+    await this.stopProxyInstance(oldProxy); // 先停止旧代理，再建新代理
+    if (this.disposed || this.stopRequested || this.proxyGeneration !== generation
+      || this.authToken !== token || this.sessionCookie !== cookie) {
+      return this.classifyProxyCancel(token, cookie, generation);
+    }
     const factory = this.deps.proxyFactory ?? createDefaultProxyFactory(this.deps.log);
-    for (let attempt = 1; attempt <= PROXY_RETRY_ATTEMPTS; attempt++) {
+    const deadline = Date.now() + this.proxyReadyTimeoutMs();
+    let consecutiveExchangeFailures = 0;
+    let cookieFallbackTried = false;
+
+    for (;;) {
+      if (this.disposed || this.stopRequested || this.proxyGeneration !== generation
+        || this.authToken !== token || this.sessionCookie !== cookie) {
+        return this.classifyProxyCancel(token, cookie, generation);
+      }
+      if (this.proxyRetryAttempts > 0 && Date.now() >= deadline) {
+        this.logProxyRetryDeadline();
+        return 'failed';
+      }
+      let initialCookie: string | undefined = token ? undefined : cookie ?? undefined;
+      // 持久化 Cookie 复用快路径：仅在无新令牌，或交换连续 401/超时且存在持久化 sessionCookie 时启用；
+      // 真实 DshProxy.start(initialCookie) 只跳过交换不会失败，因此先用轻量探测校验 Cookie 有效性，
+      // 每个连接窗口仅尝试一次，失效/未确认则回落令牌交换（不破坏多窗口独立 peer/lastLaunchToken 语义）。
+      if (token !== null && !cookieFallbackTried && consecutiveExchangeFailures >= PROXY_COOKIE_FALLBACK_AFTER_EXCHANGE_FAILURES) {
+        cookieFallbackTried = true;
+        const persisted = await this.loadPersistedSessionCookie();
+        if (this.disposed || this.stopRequested || this.proxyGeneration !== generation
+          || this.authToken !== token || this.sessionCookie !== cookie) {
+          return this.classifyProxyCancel(token, cookie, generation);
+        }
+        if (persisted) {
+          const cookieName = persisted.split('=')[0];
+          const probeTimeoutMs = Math.min(this.proxyExchangeTimeoutMs(), this.startupProbeTimeout());
+          const probe = await this.deps.probeService(this.opts.host, this.opts.port, probeTimeoutMs, undefined, persisted);
+          if (this.disposed || this.stopRequested || this.proxyGeneration !== generation
+            || this.authToken !== token || this.sessionCookie !== cookie) {
+            return this.classifyProxyCancel(token, cookie, generation);
+          }
+          if (probe === 'dsh') {
+            initialCookie = persisted;
+            this.deps.log(`[proxy] 令牌交换连续失败 ${consecutiveExchangeFailures} 次，持久化会话 Cookie（${cookieName}）校验有效，尝试以该 Cookie 复用`);
+          } else if (probe === 'dsh-unauthenticated') {
+            this.deps.log(`[proxy] 持久化会话 Cookie（${cookieName}）校验失效（dsh 明确拒绝），清除后回落令牌交换`);
+            await this.forgetSessionCookie();
+            if (this.disposed || this.stopRequested || this.proxyGeneration !== generation
+              || this.authToken !== token || this.sessionCookie !== cookie) {
+              return this.classifyProxyCancel(token, cookie, generation);
+            }
+          } else {
+            this.deps.log(`[proxy] 持久化会话 Cookie（${cookieName}）校验未确认（${probe}），保留凭据并回落令牌交换`);
+          }
+        }
+      }
+      const attempt = this.proxyRetryAttempts + 1;
+      this.proxyRetryAttempts = attempt;
+      let proxy: DshProxyLike | null = null;
       try {
-        const proxy = factory({
+        proxy = factory({
           target: { host: this.opts.host, port: this.opts.port },
           token: token ?? '',
-          // 预置 Cookie 仅用于无令牌的复用场景；有令牌时必须走令牌交换
-          initialCookie: token ? undefined : cookie ?? undefined,
+          initialCookie,
           proxyPort: this.opts.proxyPort ?? 0,
           storageSnapshotGetter: this.deps.storageSnapshotGetter,
           wsTransport: this.opts.wsTransport ?? 'auto',
+          exchangeTimeoutMs: this.proxyExchangeTimeoutMs(),
+          // 代理转发 401 自动重新交换 / setToken 刷新 Cookie 时通知管理器重新持久化；
+          // 按当前代理身份/代次与当前绑定令牌校验（setToken 热更新后旧闭包仍可持久化），
+          // stop/dispose/替换/凭据变化后旧代理回调一律忽略（防泄漏/循环）。
+          onCookieRefreshed: (refreshed: string) => {
+            if (this.disposed || this.stopRequested) return;
+            if (this.proxyGeneration !== generation) return;
+            if (this.proxy === proxy) {
+              // 已安装为当前代理：按当前绑定令牌校验（支持热更新后旧闭包继续持久化）
+              if (this.proxyToken !== this.authToken) return;
+            } else if (this.proxy === null) {
+              // 启动交换阶段（代理尚未挂回）：按创建时凭据校验
+              if (this.authToken !== token || this.sessionCookie !== cookie) return;
+            } else {
+              return;
+            }
+            if (token === null && this.sessionCookie !== cookie) return;
+            void this.persistSessionCookie(refreshed);
+          },
         });
         await proxy.start();
-        if (this.proxyGeneration !== generation) {
+        if (this.disposed || this.stopRequested || this.proxyGeneration !== generation) {
           this.deps.log('[proxy] 代理启动完成前已被停止/替换，丢弃本次实例（避免悬挂代理与错位 proxyKey）');
-          try {
-            await proxy.stop();
-          } catch (err) {
-            this.deps.log(`[proxy] 丢弃过期代理时停止失败: ${String(err)}`);
-          }
-          return;
+          await this.stopProxyInstance(proxy);
+          return this.classifyProxyCancel(token, cookie, generation);
+        }
+        if (this.authToken !== token || this.sessionCookie !== cookie) {
+          await this.stopProxyInstance(proxy);
+          return 'cancelled';
         }
         this.proxy = proxy;
         this.proxyKey = key;
-        this.deps.log(`[proxy] 面板嵌入代理已启动: ${proxy.url}（webview 无 Cookie 访问）`);
-        if (token) {
+        this.proxyToken = token;
+        this.proxyLastError = null;
+        this.proxyRetryAttempts = 0; // 成功重置退避
+        this.proxyDeadlineLogged = false;
+        this.deps.log(`[proxy] 面板嵌入代理已启动（第 ${attempt} 次尝试）: ${proxy.url}（webview 无 Cookie 访问）`);
+        if (token !== null) {
           const session = proxy.sessionCookie;
           if (typeof session === 'string' && session) await this.persistSessionCookie(session);
         }
-        return;
+        return 'ready';
       } catch (err) {
-        if (this.proxyGeneration !== generation) return; // 已被新一轮接管：勿清空新代理/继续重试
+        if (this.proxyGeneration !== generation) {
+          return this.classifyProxyCancel(token, cookie, generation); // 已被新一轮接管：勿清空新代理/继续重试
+        }
+        if (this.disposed || this.stopRequested) return 'cancelled';
+        if (this.authToken !== token || this.sessionCookie !== cookie) return 'cancelled';
         this.proxy = null;
         this.proxyKey = null;
-        if (attempt < PROXY_RETRY_ATTEMPTS) {
-          this.deps.log(`[proxy] 面板嵌入代理启动失败（第 ${attempt}/${PROXY_RETRY_ATTEMPTS} 次），${PROXY_RETRY_DELAY_MS}ms 后重试: ${String(err)}`);
-          await new Promise((r) => setTimeout(r, PROXY_RETRY_DELAY_MS));
-        } else {
-          this.deps.log(`[proxy] 面板嵌入代理启动失败（已重试 ${PROXY_RETRY_ATTEMPTS} 次），面板将显示"正在连接"占位页: ${String(err)}`);
+        this.proxyLastError = String(err);
+        // token 模式且未走 Cookie 快路径的启动失败记为 exchange 连续失败（用于触发 Cookie 复用快路径）
+        if (token !== null && initialCookie === undefined) consecutiveExchangeFailures += 1;
+        if (!this.dshProbeReady) {
+          // 探针未显示 DSH 就绪：不做连续长耗时 exchange 重试，留待探针就绪事件触发
+          this.pendingProxyTrigger = true;
+          this.deps.log(`[proxy] 面板嵌入代理首试失败（第 ${attempt} 次），探针尚未显示 DSH 就绪，等待探针就绪后重试: ${String(err)}`);
+          return 'failed';
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          this.logProxyRetryDeadline();
+          return 'failed';
+        }
+        const delay = Math.min(this.proxyRetryDelay(attempt), remaining);
+        this.deps.log(`[proxy] 面板嵌入代理启动失败（第 ${attempt} 次），${delay}ms 后重试: ${String(err)}`);
+        const completed = await this.waitProxyRetryDelay(delay);
+        if (!completed) return this.classifyProxyCancel(token, cookie, generation);
+        if (this.disposed || this.stopRequested || this.proxyGeneration !== generation
+          || this.authToken !== token || this.sessionCookie !== cookie) {
+          return this.classifyProxyCancel(token, cookie, generation);
         }
       }
     }
   }
 
-  /** 停止面板嵌入代理（幂等）；代次递增使进行中的 ensureProxy 结果作废 */
-  private async stopProxy(): Promise<void> {
+  private logProxyRetryDeadline(): void {
+    if (this.proxyDeadlineLogged) return;
+    this.proxyDeadlineLogged = true;
+    this.deps.log(
+      `[proxy] 面板嵌入代理重试截止（可重试：连接窗口 ${this.proxyReadyTimeoutMs()}ms 已到，尝试 ${this.proxyRetryAttempts} 次），面板将显示可重试失败页，最近错误: ${this.proxyLastError ?? '无'}`,
+    );
+  }
+
+  private async loadPersistedSessionCookie(): Promise<string | null> {
+    const store = this.deps.cookieStore;
+    if (!store) return null;
+    try {
+      return await store.load(this.opts.host, this.opts.port);
+    } catch (err) {
+      this.deps.log(`[proxy] 读取持久化会话 Cookie 失败: ${String(err)}`);
+      return null;
+    }
+  }
+
+  /** 停止面板嵌入代理（幂等）；代次递增使进行中的 ensureProxy 结果作废，并取消 pending 退避 timer */
+  private async stopProxy(kind: 'disconnect' | 'other' = 'other'): Promise<void> {
     this.proxyGeneration += 1;
+    this.proxyStopKind = kind;
+    this.proxyStopGeneration = this.proxyGeneration;
+    this.cancelProxyRetryWait();
+    this.proxyEnsureInFlight = null;
+    this.proxyRetryAttempts = 0;
+    this.proxyLastError = null;
+    this.proxyDeadlineLogged = false;
+    this.pendingProxyTrigger = false;
     const proxy = this.proxy;
     this.proxy = null;
     this.proxyKey = null;
-    if (proxy) {
-      try {
-        await proxy.stop();
-      } catch (err) {
-        this.deps.log(`[proxy] 停止代理失败: ${String(err)}`);
-      }
-    }
+    this.proxyToken = null;
+    await this.stopProxyInstance(proxy);
   }
 
   /** 应用新配置；仅 host/port 变化且自启服务在跑时自动重启（其余项原地生效） */
@@ -2389,16 +3006,18 @@ export class ServiceManager {
       this.authToken = this.opts.externalToken ?? null;
       this.sessionCookie = null; // 令牌模式：会话改为令牌交换，不再使用旧 Cookie
       void (async () => {
-        await this.ensureProxy(); // key 含令牌：变化时自动重建代理并重新交换
-        this.set({ url: this.url(), embedUrl: this.proxy?.url ?? null });
+        const outcome = await this.ensureProxy(); // key 含令牌：变化时自动重建代理并重新交换
+        if (this.disposed || this.stopRequested) return;
+        this.set({ url: this.url(), embedUrl: outcome === 'ready' ? this.proxy?.url ?? null : null });
       })();
     } else if (transportChanged && this.snapshot.state === 'ready') {
       // WebSocket 传输方式变化：页面注入标记由代理生成，重建代理以让新配置在下次面板重载时生效
       this.proxyKey = null;
       void (async () => {
         await this.stopProxy();
-        await this.ensureProxy();
-        this.set({ embedUrl: this.proxy?.url ?? null });
+        const outcome = await this.ensureProxy();
+        if (this.disposed || this.stopRequested) return;
+        this.set({ embedUrl: outcome === 'ready' ? this.proxy?.url ?? null : null });
       })();
     }
     return Promise.resolve(this.getSnapshot());

@@ -128,10 +128,10 @@ test('isEditableElement 只认可接收文本编辑的元素', () => {
 
 test('pasteTargetOf 判定编辑命令目标类型', () => {
   // 桩：模拟 .closest('.xterm') 命中的元素
-  const xtermStub = { closest(sel) { return sel === '.xterm' ? {} : null; } };
+  const xtermStub = { closest(sel: string) { return sel === '.xterm' ? {} : null; } };
   const notXtermStub = { closest() { return null; } };
   const editableStub = { tagName: 'TEXTAREA', closest() { return null; } };
-  const composerStub = { tagName: 'DIV', closest(sel) { return sel === '[data-composer-input]' ? {} : null; } };
+  const composerStub = { tagName: 'DIV', closest(sel: string) { return sel === '[data-composer-input]' ? {} : null; } };
   const plainDiv = { tagName: 'DIV', closest() { return null; } };
 
   // terminal：target 在 .xterm 内
@@ -198,7 +198,7 @@ test('resolveWindowOpenUrl 归一化 window.open 的 url', () => {
 });
 
 test('createBridgedPopup：最小 WindowProxy 替身', () => {
-  const opened = [];
+  const opened: string[] = [];
   const popup = createBridgedPopup((url) => { opened.push(url); });
   // 初始 closed=false
   assert.equal(popup.closed, false);

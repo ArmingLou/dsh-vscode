@@ -84,6 +84,13 @@ function toManagerOptions(config: DshConfig): ManagerOptions {
     rememberLaunchToken: config.rememberLaunchToken, // 记住并自动重试最后一次启动令牌（dsh.rememberLaunchToken）
     proxyPort: config.proxyPort, // 面板代理监听端口（dsh.proxyPort）
     wsTransport: config.wsTransport, // 页面 WebSocket 传输方式（dsh.wsTransport）
+    proxyReadyTimeoutMs: config.proxyReadyTimeoutMs,
+    proxyRetryBaseDelayMs: config.proxyRetryBaseDelayMs,
+    proxyRetryMaxDelayMs: config.proxyRetryMaxDelayMs,
+    proxyRetryJitterRatio: config.proxyRetryJitterRatio,
+    proxyRetryMinWakeDelayMs: config.proxyRetryMinWakeDelayMs,
+    proxyExchangeTimeoutMs: config.proxyExchangeTimeoutMs,
+    probeBackoffMaxMs: config.probeBackoffMaxMs,
     timeoutMs: 3000,
     startupProbeTimeoutMs: STARTUP_PROBE_TIMEOUT_MS,
     pollMs: 500,
@@ -576,7 +583,6 @@ export function activate(context: vscode.ExtensionContext): void {
       while (Object.keys(current).length > STORAGE_SYNC_MAX_SESSIONS || jsonSize() > STORAGE_SYNC_MAX_BYTES) {
         const keys = Object.keys(current);
         if (keys.length === 0) break;
-        const oldest = keys[0];
         const next: Record<string, string> = {};
         for (let i = 1; i < keys.length; i++) next[keys[i]] = current[keys[i]];
         current = next;

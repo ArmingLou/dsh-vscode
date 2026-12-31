@@ -14,6 +14,9 @@ test('合法配置原样通过', () => {
     openInBrowser: false, remoteEnabled: false, imageFallback: true, shortcuts: DEFAULTS.shortcuts,
     externalToken: '', rememberLaunchToken: true, workspaceSwitch: 'auto', proxyPort: 0,
     wsTransport: 'auto',
+    proxyReadyTimeoutMs: 60000, proxyRetryBaseDelayMs: 250, proxyRetryMaxDelayMs: 4000,
+    proxyRetryJitterRatio: 0.2, proxyRetryMinWakeDelayMs: 250, proxyExchangeTimeoutMs: 5000,
+    probeBackoffMaxMs: 2000,
   });
 });
 
@@ -211,4 +214,93 @@ test('dsh.wsTransport：缺省 auto，合法值原样，非法值回退并记录
   assert.equal(config.wsTransport, 'auto');
   assert.equal(errors.length, 1);
   assert.ok(errors[0].includes('dsh.wsTransport'));
+});
+
+
+// —— 99.0.18 代理重试/交换超时/探针退避配置层 ——
+test('代理重试与探针退避配置：默认值与合法值解析', () => {
+  const d = normalizeConfig({}).config;
+  assert.equal(d.proxyReadyTimeoutMs, 60000);
+  assert.equal(d.proxyRetryBaseDelayMs, 250);
+  assert.equal(d.proxyRetryMaxDelayMs, 4000);
+  assert.equal(d.proxyRetryJitterRatio, 0.2);
+  assert.equal(d.proxyRetryMinWakeDelayMs, 250);
+  assert.equal(d.proxyExchangeTimeoutMs, 5000);
+  assert.equal(d.probeBackoffMaxMs, 2000);
+  const r = normalizeConfig({
+    proxyReadyTimeoutMs: 120000,
+    proxyRetryBaseDelayMs: 100,
+    proxyRetryMaxDelayMs: 2000,
+    proxyRetryJitterRatio: 0,
+    proxyRetryMinWakeDelayMs: 0,
+    proxyExchangeTimeoutMs: 8000,
+    probeBackoffMaxMs: 800,
+  });
+  assert.deepEqual(r.errors, []);
+  assert.equal(r.config.proxyReadyTimeoutMs, 120000);
+  assert.equal(r.config.proxyRetryBaseDelayMs, 100);
+  assert.equal(r.config.proxyRetryMaxDelayMs, 2000);
+  assert.equal(r.config.proxyRetryJitterRatio, 0);
+  assert.equal(r.config.proxyRetryMinWakeDelayMs, 0);
+  assert.equal(r.config.proxyExchangeTimeoutMs, 8000);
+  assert.equal(r.config.probeBackoffMaxMs, 800);
+});
+
+test('代理重试与探针退避配置：0/负/NaN/Infinity/越界回退默认并记录错误', () => {
+  const cases: Array<[keyof import('../src/config').RawDshConfig, unknown[]]> = [
+    ['proxyReadyTimeoutMs', [0, -1, Number.NaN, Number.POSITIVE_INFINITY]],
+    ['proxyRetryBaseDelayMs', [0, -1, Number.NaN, Number.POSITIVE_INFINITY]],
+    ['proxyRetryMaxDelayMs', [0, -1, Number.NaN, Number.POSITIVE_INFINITY]],
+    ['proxyRetryJitterRatio', [-0.1, 1.1, Number.NaN, Number.POSITIVE_INFINITY]],
+    ['proxyRetryMinWakeDelayMs', [-1, Number.NaN, Number.POSITIVE_INFINITY]],
+    ['proxyExchangeTimeoutMs', [0, -1, Number.NaN, Number.POSITIVE_INFINITY]],
+    ['probeBackoffMaxMs', [0, -1, Number.NaN, Number.POSITIVE_INFINITY]],
+  ];
+  for (const [key, bads] of cases) {
+    for (const bad of bads) {
+      const r = normalizeConfig({ [key]: bad as number });
+      assert.equal((r.config as unknown as Record<string, unknown>)[key], (DEFAULTS as unknown as Record<string, unknown>)[key], `${key}=${String(bad)} 应回退默认`);
+      assert.equal(r.errors.length, 1, `${key}=${String(bad)} 应记录错误`);
+      assert.ok(r.errors[0].startsWith(`dsh.${key}`), '错误应包含配置键');
+    }
+  }
+});
+
+test('代理重试配置：毫秒项拒绝 0.5/0.9/小数与超上限（对齐 schema minimum 1 / integer / maximum）', () => {
+  const msBads: Array<[keyof import('../src/config').RawDshConfig, number[]]> = [
+    ['proxyReadyTimeoutMs', [0.5, 0.9, 1.5, 3600001]],
+    ['proxyRetryBaseDelayMs', [0.5, 0.9, 1.5, 600001]],
+    ['proxyRetryMaxDelayMs', [0.5, 0.9, 1.5, 600001]],
+    ['proxyRetryMinWakeDelayMs', [0.5, 0.9, 1.5, 600001]],
+    ['proxyExchangeTimeoutMs', [0.5, 0.9, 1.5, 600001]],
+    ['probeBackoffMaxMs', [0.5, 0.9, 1.5, 600001]],
+  ];
+  for (const [key, bads] of msBads) {
+    for (const bad of bads) {
+      const r = normalizeConfig({ [key]: bad as number });
+      assert.equal((r.config as unknown as Record<string, unknown>)[key], (DEFAULTS as unknown as Record<string, unknown>)[key], `${key}=${String(bad)} 应回退默认`);
+      assert.equal(r.errors.length, 1, `${key}=${String(bad)} 应记录错误`);
+    }
+  }
+  // 边界合法值：minimum 与 maximum 原样通过
+  const ok = normalizeConfig({
+    proxyReadyTimeoutMs: 3600000,
+    proxyRetryBaseDelayMs: 1,
+    proxyRetryMaxDelayMs: 600000,
+    proxyRetryMinWakeDelayMs: 0,
+    proxyExchangeTimeoutMs: 600000,
+    probeBackoffMaxMs: 1,
+  });
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.config.proxyReadyTimeoutMs, 3600000);
+  assert.equal(ok.config.proxyRetryBaseDelayMs, 1);
+  assert.equal(ok.config.proxyRetryMaxDelayMs, 600000);
+  assert.equal(ok.config.proxyRetryMinWakeDelayMs, 0);
+  assert.equal(ok.config.proxyExchangeTimeoutMs, 600000);
+  assert.equal(ok.config.probeBackoffMaxMs, 1);
+  // 抖动比例不是毫秒项：允许 0..1 小数，越界/非有限回退
+  assert.equal(normalizeConfig({ proxyRetryJitterRatio: 0.25 }).config.proxyRetryJitterRatio, 0.25);
+  const jitterBad = normalizeConfig({ proxyRetryJitterRatio: 1.01 });
+  assert.equal(jitterBad.config.proxyRetryJitterRatio, 0.2);
+  assert.equal(jitterBad.errors.length, 1);
 });

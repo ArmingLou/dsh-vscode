@@ -217,6 +217,7 @@ test('S1′-c: 包目录在但 lib/client.js 缺失 → 不报 ok（fail-closed�
   const opts = fullyInstalledOpts();
   const profile = `${opts.dshHome}/profiles/web`;
   const [primary] = bridgeTargetDirs(profile);
+  assert.ok(opts.fs.removeFile, '测试文件系统需提供 removeFile');
   opts.fs.removeFile(`${primary}/lib/client.js`);
   const r = installBridge(opts);
   assert.notEqual(r.status, 'ok', '目标不完整时绝不应报 ok');

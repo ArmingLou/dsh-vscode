@@ -2,7 +2,7 @@
   "name": "dsh-vscode-panel",
   "displayName": "DSH",
   "description": "在 VS Code 侧边栏中使用 DeepSeek Harness（DSH）网页界面",
-  "version": "99.0.17",
+  "version": "99.0.18",
   "publisher": "Fengze233",
   "icon": "assets/icon.png",
   "license": "MIT",
@@ -292,6 +292,55 @@
           ],
           "default": "auto",
           "markdownDescription": "%dsh.config.wsTransport%"
+        },
+        "dsh.proxyReadyTimeoutMs": {
+          "type": "number",
+          "default": 60000,
+          "minimum": 1,
+          "maximum": 3600000,
+          "markdownDescription": "%dsh.config.proxyReadyTimeoutMs%"
+        },
+        "dsh.proxyRetryBaseDelayMs": {
+          "type": "number",
+          "default": 250,
+          "minimum": 1,
+          "maximum": 600000,
+          "markdownDescription": "%dsh.config.proxyRetryBaseDelayMs%"
+        },
+        "dsh.proxyRetryMaxDelayMs": {
+          "type": "number",
+          "default": 4000,
+          "minimum": 1,
+          "maximum": 600000,
+          "markdownDescription": "%dsh.config.proxyRetryMaxDelayMs%"
+        },
+        "dsh.proxyRetryJitterRatio": {
+          "type": "number",
+          "default": 0.2,
+          "minimum": 0,
+          "maximum": 1,
+          "markdownDescription": "%dsh.config.proxyRetryJitterRatio%"
+        },
+        "dsh.proxyRetryMinWakeDelayMs": {
+          "type": "number",
+          "default": 250,
+          "minimum": 0,
+          "maximum": 600000,
+          "markdownDescription": "%dsh.config.proxyRetryMinWakeDelayMs%"
+        },
+        "dsh.proxyExchangeTimeoutMs": {
+          "type": "number",
+          "default": 5000,
+          "minimum": 1,
+          "maximum": 600000,
+          "markdownDescription": "%dsh.config.proxyExchangeTimeoutMs%"
+        },
+        "dsh.probeBackoffMaxMs": {
+          "type": "number",
+          "default": 2000,
+          "minimum": 1,
+          "maximum": 600000,
+          "markdownDescription": "%dsh.config.probeBackoffMaxMs%"
         }
       }
     }

@@ -36,5 +36,12 @@
   "dsh.walkthrough.description": "Use the DeepSeek Harness web UI right inside VS Code.",
   "dsh.walkthrough.step.title": "Open the DSH panel",
   "dsh.walkthrough.step.description": "Click the DSH icon in the Activity Bar, or run [DSH: Open Panel](command:dsh.openPanel). The panel starts (or reuses) the dsh web service and embeds the DSH page in the sidebar.",
-  "dsh.cmd.copyLogs.title": "DSH: Copy Logs"
+  "dsh.cmd.copyLogs.title": "DSH: Copy Logs",
+  "dsh.config.proxyReadyTimeoutMs": "Panel proxy ready connection window in milliseconds (integer, minimum 1, maximum 3600000, default 60000). Within this window the proxy keeps retrying with exponential backoff; when it expires the panel shows a retryable failure. Non-integer, out-of-range, or non-finite values fall back to the default.",
+  "dsh.config.proxyRetryBaseDelayMs": "Base delay in milliseconds for exponential proxy retry backoff (integer, minimum 1, maximum 600000, default 250). Non-integer, out-of-range, or non-finite values fall back to the default.",
+  "dsh.config.proxyRetryMaxDelayMs": "Maximum delay in milliseconds for exponential proxy retry backoff (integer, minimum 1, maximum 600000, default 4000). Non-integer, out-of-range, or non-finite values fall back to the default.",
+  "dsh.config.proxyRetryJitterRatio": "Jitter ratio (finite number in 0..1, default 0.2) applied to proxy retry backoff delays; set to 0 for deterministic timing. Invalid values fall back to the default.",
+  "dsh.config.proxyRetryMinWakeDelayMs": "Minimum delay in milliseconds before an event can wake a pending proxy retry wait early (integer, minimum 0, maximum 600000, default 250; 0 allowed). Non-integer, out-of-range, or non-finite values fall back to the default.",
+  "dsh.config.proxyExchangeTimeoutMs": "Timeout in milliseconds for a single token exchange request (integer, minimum 1, maximum 600000, default 5000). Non-integer, out-of-range, or non-finite values fall back to the default.",
+  "dsh.config.probeBackoffMaxMs": "Maximum delay in milliseconds for exponential startup probe polling backoff (integer, minimum 1, maximum 600000, default 2000). Non-integer, out-of-range, or non-finite values fall back to the default."
 }

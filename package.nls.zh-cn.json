@@ -36,5 +36,12 @@
   "dsh.walkthrough.description": "在 VS Code 内直接使用 DeepSeek Harness 网页界面。",
   "dsh.walkthrough.step.title": "打开 DSH 面板",
   "dsh.walkthrough.step.description": "点击左侧活动栏的 DSH 图标，或运行 [DSH: 打开面板](command:dsh.openPanel)。面板会自动启动（或复用）dsh web 服务，并在侧边栏内嵌显示 DSH 网页。",
-  "dsh.cmd.copyLogs.title": "DSH: 复制日志"
+  "dsh.cmd.copyLogs.title": "DSH: 复制日志",
+  "dsh.config.proxyReadyTimeoutMs": "面板代理就绪连接窗口（毫秒，整数，最小 1，最大 3600000，默认 60000）。窗口内按指数退避持续重试，窗口到期后面板显示可重试失败页；非整数、超范围或非有限值回退默认。",
+  "dsh.config.proxyRetryBaseDelayMs": "面板代理重试指数退避基础间隔（毫秒，整数，最小 1，最大 600000，默认 250）。非整数、超范围或非有限值回退默认。",
+  "dsh.config.proxyRetryMaxDelayMs": "面板代理重试指数退避上限间隔（毫秒，整数，最小 1，最大 600000，默认 4000）。非整数、超范围或非有限值回退默认。",
+  "dsh.config.proxyRetryJitterRatio": "面板代理重试退避抖动比例（0~1 的有限数，默认 0.2）；设为 0 可获得确定时序。非法值回退默认。",
+  "dsh.config.proxyRetryMinWakeDelayMs": "事件提前唤醒代理重试等待的最小等待（毫秒，整数，最小 0，最大 600000，默认 250；允许 0）。非整数、超范围或非有限值回退默认。",
+  "dsh.config.proxyExchangeTimeoutMs": "单次令牌交换请求超时（毫秒，整数，最小 1，最大 600000，默认 5000）。非整数、超范围或非有限值回退默认。",
+  "dsh.config.probeBackoffMaxMs": "启动期探测轮询指数退避上限（毫秒，整数，最小 1，最大 600000，默认 2000）。非整数、超范围或非有限值回退默认。"
 }

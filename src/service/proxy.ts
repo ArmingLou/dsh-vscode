@@ -65,7 +65,38 @@ export interface DshProxyOptions {
    * 注入到页面 HTML 的 window.__DSH_WS_TRANSPORT__，由 ws-shim 据此决策；非法值回落 auto。
    */
   wsTransport?: WsTransport;
+  /**
+   * 令牌交换单次请求超时毫秒（默认 5000）。超时会主动销毁请求并返回可重试错误，
+   * 由上层 ensureProxy 退避重试直至连接窗口截止。
+   */
+  exchangeTimeoutMs?: number;
+  /**
+   * 会话 Cookie 刷新通知（start 交换、setToken、转发 401 自动重新交换成功后调用）：
+   * 上层管理器据此重新持久化最新 Cookie，避免持久化值停留在 initialCookie 旧值。
+   * 回调异常仅记日志，不影响代理转发；回调不得反向调用代理重建以免循环。
+   */
+  onCookieRefreshed?: (cookie: string) => void | Promise<void>;
   log?: (line: string) => void;
+}
+
+/** 令牌交换默认超时（毫秒） */
+export const DEFAULT_EXCHANGE_TIMEOUT_MS = 5000;
+
+/** 令牌交换失败分类：均可由上层退避重试 */
+export type ProxyExchangeErrorCode = 'no_token' | 'timeout' | 'unauthorized' | 'http' | 'no_cookie' | 'network';
+
+/** 令牌交换的可重试错误（携带失败分类与 HTTP 状态，便于上层诊断与策略判断） */
+export class ProxyExchangeError extends Error {
+  readonly retryable = true;
+  readonly code: ProxyExchangeErrorCode;
+  readonly status?: number;
+
+  constructor(code: ProxyExchangeErrorCode, message: string, status?: number) {
+    super(message);
+    this.name = 'ProxyExchangeError';
+    this.code = code;
+    this.status = status;
+  }
 }
 
 /** dsh 会话 Cookie 名的稳定前缀（dsh-client-connection 的 COOKIE_PREFIX） */
@@ -119,8 +150,31 @@ export class DshProxy {
   private upgradedSockets = new Set<Duplex>();
   /** WebSocket-over-HTTP 隧道（端口确定后创建；stop 时销毁） */
   private tunnel: WsTunnel | null = null;
+  /** 最近一次令牌交换失败（诊断用；成功后清空） */
+  private lastExchangeError: ProxyExchangeError | null = null;
 
   constructor(private opts: DshProxyOptions) {}
+
+  /** 最近一次令牌交换失败详情（无失败时为 null） */
+  get exchangeError(): ProxyExchangeError | null {
+    return this.lastExchangeError;
+  }
+
+  /** 安全通知 Cookie 刷新：同步/异步回调异常一律吞掉并记日志，绝不反过来打断代理 */
+  private notifyCookieRefreshed(cookie: string): void {
+    const cb = this.opts.onCookieRefreshed;
+    if (!cb) return;
+    try {
+      const result = cb(cookie);
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        (result as Promise<void>).catch((err) => {
+          this.opts.log?.(`[proxy] 会话 Cookie 刷新回调失败: ${String(err)}`);
+        });
+      }
+    } catch (err) {
+      this.opts.log?.(`[proxy] 会话 Cookie 刷新回调失败: ${String(err)}`);
+    }
+  }
 
   /** 面板嵌入地址（无令牌；经本代理注入会话 Cookie） */
   get url(): string {
@@ -142,8 +196,14 @@ export class DshProxy {
     if (this.opts.initialCookie !== undefined) {
       // 预置会话（复用外来实例）：跳过令牌交换，直接以该 Cookie 注入
       this.cookie = this.opts.initialCookie;
-    } else if (!(await this.exchange())) {
-      throw new Error('dsh proxy: token exchange failed (expected 303 + dsh-auth cookie)');
+    } else {
+      const err = await this.exchangeAttempt();
+      if (err) {
+        this.lastExchangeError = err;
+        this.opts.log?.(`[proxy] 令牌交换失败（可重试，${err.code}${err.status !== undefined ? ` HTTP ${err.status}` : ''}）：${err.message}`);
+        throw err;
+      }
+      this.lastExchangeError = null;
     }
     const server = createServer((req, res) => void this.forward(req, res));
     // DSH 前端实时通道（Typert Remote 流）走 WebSocket 升级（/api/remote.mux）：
@@ -219,36 +279,71 @@ export class DshProxy {
   /** 令牌变更（重启后新进程新令牌）：重新交换会话 Cookie */
   async setToken(token: string): Promise<void> {
     this.opts.token = token;
-    if (!(await this.exchange())) {
-      throw new Error('dsh proxy: token re-exchange failed');
+    const err = await this.exchangeAttempt();
+    if (err) {
+      this.lastExchangeError = err;
+      this.opts.log?.(`[proxy] 令牌重新交换失败（可重试，${err.code}${err.status !== undefined ? ` HTTP ${err.status}` : ''}）：${err.message}`);
+      throw new ProxyExchangeError(err.code, 'dsh proxy: token re-exchange failed', err.status);
     }
+    this.lastExchangeError = null;
+  }
+
+  /** 按配置读取交换超时（非法值回落默认 5000ms） */
+  private exchangeTimeoutMs(): number {
+    const configured = this.opts.exchangeTimeoutMs;
+    if (configured !== undefined && Number.isFinite(configured) && configured > 0) return configured;
+    return DEFAULT_EXCHANGE_TIMEOUT_MS;
   }
 
   /**
    * 令牌交换：GET /?token=X → 303 Location:/ + Set-Cookie: dsh-auth-*。
    * 该 303 只在令牌有效时发出；Set-Cookie 即会话凭据（HttpOnly，仅本代理持有）。
-   * 无令牌（复用外来实例会话）时无法交换：返回 false 由调用方降级，绝不发起无效请求。
+   * 成功返回 null；失败返回可重试错误（携带分类/HTTP 状态/最近错误），由上层退避重试。
    */
-  private async exchange(): Promise<boolean> {
+  private async exchangeAttempt(): Promise<ProxyExchangeError | null> {
     if (!this.opts.token) {
       this.opts.log?.('[proxy] 无访问令牌（复用外来实例会话），无法重新交换会话 Cookie');
-      return false;
+      return new ProxyExchangeError('no_token', 'dsh proxy: token exchange failed (no token)');
     }
     const { host, port } = this.opts.target;
     const url = `http://${host}:${port}/?token=${encodeURIComponent(this.opts.token)}`;
+    const timeoutMs = this.exchangeTimeoutMs();
     try {
       // 直连而非全局 fetch：RSCode(Bun) 的 fetch 受代理 env 影响，回环请求会被代理劫持。
-      // 显式给 10s 超时：令牌交换发生在 dsh 冷启动/重启后，旧 fetch 实现无超时，
-      // 沿用 directHttpGet 的 3s 默认值会让慢启动被误判为交换失败（进而降级/回退）。
-      const res = await directHttpGet(url, { timeoutMs: 10000 });
-      if (res.status !== 303) return false;
+      const res = await directHttpGet(url, { timeoutMs });
+      if (res.status !== 303) {
+        const code: ProxyExchangeErrorCode = res.status === 401 ? 'unauthorized' : 'http';
+        return new ProxyExchangeError(code, `dsh proxy: token exchange failed (expected 303 + dsh-auth cookie, got HTTP ${res.status})`, res.status);
+      }
       const session = res.setCookies.find((c) => c.startsWith(DSH_COOKIE_PREFIX));
-      if (session === undefined) return false;
-      this.cookie = session.split(';')[0]; // name=value（去掉 Max-Age/Path 等属性）
-      return true;
-    } catch {
+      if (session === undefined) {
+        return new ProxyExchangeError('no_cookie', 'dsh proxy: token exchange failed (missing dsh-auth cookie)', res.status);
+      }
+      const nextCookie = session.split(';')[0]; // name=value（去掉 Max-Age/Path 等属性）
+      const changed = this.cookie !== nextCookie;
+      this.cookie = nextCookie;
+      if (changed) this.notifyCookieRefreshed(nextCookie);
+      return null;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const isTimeout = /timeout/i.test(detail);
+      return new ProxyExchangeError(
+        isTimeout ? 'timeout' : 'network',
+        `dsh proxy: token exchange failed (${isTimeout ? 'timeout' : 'network'}: ${detail})`,
+      );
+    }
+  }
+
+  /** 旧调用点兼容：仅返回是否交换成功 */
+  private async exchange(): Promise<boolean> {
+    const err = await this.exchangeAttempt();
+    if (err) {
+      this.lastExchangeError = err;
+      this.opts.log?.(`[proxy] 令牌交换失败（可重试，${err.code}）：${err.message}`);
       return false;
     }
+    this.lastExchangeError = null;
+    return true;
   }
 
   /** 转发一个 webview 请求；返回是否成功写出响应（401 会话失效时返回 false） */
@@ -760,6 +855,6 @@ export interface DshProxyLike {
 
 /** 默认代理工厂（管理器未注入时使用；把扩展日志接到代理日志） */
 export function createDefaultProxyFactory(log: (line: string) => void) {
-  return (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string>; wsTransport?: WsTransport }): DshProxyLike =>
+  return (opts: { target: DshProxyTarget; token: string; initialCookie?: string; proxyPort?: number; storageSnapshotGetter?: () => Record<string, string>; wsTransport?: WsTransport; exchangeTimeoutMs?: number; onCookieRefreshed?: (cookie: string) => void | Promise<void> }): DshProxyLike =>
     new DshProxy({ ...opts, log });
 }

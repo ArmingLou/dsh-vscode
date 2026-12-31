@@ -129,7 +129,15 @@ export function isTerminalCopyGesture(e: unknown, platform: string): boolean;
 export function resolveWindowOpenUrl(url: string | undefined | null, base: string): string;
 
 /** 最小 WindowProxy 替身：closed/opener/location.replace/assign/href/close/focus/postMessage */
-export function createBridgedPopup(openExternal: (absUrl: string) => void): object;
+export interface BridgedPopup {
+  closed: boolean;
+  opener: unknown;
+  location: { replace(url: string): void; assign?(url: string): void; href: string };
+  close(): void;
+  focus(): void;
+  postMessage(message: unknown, targetOrigin?: string): void;
+}
+export function createBridgedPopup(openExternal: (absUrl: string) => void): BridgedPopup;
 
 /** 判定元素是否为值可编辑（拥有 .value + .selectionStart，即 input/textarea） */
 export function isValueEditable(el: unknown): boolean;

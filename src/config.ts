@@ -53,6 +53,20 @@ export interface RawDshConfig {
    * tunnel（强制隧道，即使 Chromium/Electron 也走隧道）。
    */
   wsTransport?: string;
+  /** 面板代理就绪连接窗口（毫秒，整数 1..3600000，默认 60000）；非法回退默认 */
+  proxyReadyTimeoutMs?: number;
+  /** 代理重试指数退避基础间隔（毫秒，默认 250） */
+  proxyRetryBaseDelayMs?: number;
+  /** 代理重试指数退避上限间隔（毫秒，默认 4000） */
+  proxyRetryMaxDelayMs?: number;
+  /** 代理重试退避抖动比例（0~1，默认 0.2） */
+  proxyRetryJitterRatio?: number;
+  /** 事件提前唤醒退避等待的最小等待（毫秒，默认 250；允许 0） */
+  proxyRetryMinWakeDelayMs?: number;
+  /** 单次令牌交换超时（毫秒，默认 5000） */
+  proxyExchangeTimeoutMs?: number;
+  /** 启动期探测轮询退避上限（毫秒，默认 2000） */
+  probeBackoffMaxMs?: number;
 }
 
 /** 规范化后的配置（均有合法默认值） */
@@ -88,6 +102,20 @@ export interface DshConfig {
   proxyPort: number;
   /** 面板页面 WebSocket 传输方式（auto/native/tunnel，已校验） */
   wsTransport: 'auto' | 'native' | 'tunnel';
+  /** 面板代理就绪连接窗口（毫秒，整数 1..3600000，默认 60000） */
+  proxyReadyTimeoutMs: number;
+  /** 代理重试指数退避基础间隔（毫秒，默认 250） */
+  proxyRetryBaseDelayMs: number;
+  /** 代理重试指数退避上限间隔（毫秒，默认 4000） */
+  proxyRetryMaxDelayMs: number;
+  /** 代理重试退避抖动比例（0~1，默认 0.2） */
+  proxyRetryJitterRatio: number;
+  /** 事件提前唤醒退避等待的最小等待（毫秒，默认 250） */
+  proxyRetryMinWakeDelayMs: number;
+  /** 单次令牌交换超时（毫秒，默认 5000） */
+  proxyExchangeTimeoutMs: number;
+  /** 启动期探测轮询退避上限（毫秒，默认 2000） */
+  probeBackoffMaxMs: number;
 }
 
 /**
@@ -127,6 +155,13 @@ export const DEFAULTS: DshConfig = {
   workspaceSwitch: 'auto',
   proxyPort: 0,
   wsTransport: 'auto',
+  proxyReadyTimeoutMs: 60000,
+  proxyRetryBaseDelayMs: 250,
+  proxyRetryMaxDelayMs: 4000,
+  proxyRetryJitterRatio: 0.2,
+  proxyRetryMinWakeDelayMs: 250,
+  proxyExchangeTimeoutMs: 5000,
+  probeBackoffMaxMs: 2000,
 };
 
 /**
@@ -271,11 +306,39 @@ export function normalizeConfig(raw: RawDshConfig): { config: DshConfig; errors:
     wsTransport = raw.wsTransport;
   }
 
+  const normalizeNumeric = (
+    rawValue: number | undefined,
+    key: string,
+    fallback: number,
+    check: (v: number) => boolean,
+    desc: string,
+  ): number => {
+    if (rawValue === undefined) return fallback;
+    if (typeof rawValue !== 'number' || !Number.isFinite(rawValue) || !check(rawValue)) {
+      errors.push(`${key} must be ${desc}, got ${JSON.stringify(rawValue)}`);
+      return fallback;
+    }
+    return rawValue;
+  };
+  const msInteger = (min: number, max: number): ((v: number) => boolean) => (v: number): boolean =>
+    Number.isInteger(v) && v >= min && v <= max;
+  const unitRatio = (v: number): boolean => v >= 0 && v <= 1;
+  // 毫秒配置与 package.json schema 对齐：整数，minimum 1（minWake 允许 0），maximum 受限
+  const proxyReadyTimeoutMs = normalizeNumeric(raw.proxyReadyTimeoutMs, 'dsh.proxyReadyTimeoutMs', DEFAULTS.proxyReadyTimeoutMs, msInteger(1, 3600000), 'an integer in 1..3600000 (milliseconds)');
+  const proxyRetryBaseDelayMs = normalizeNumeric(raw.proxyRetryBaseDelayMs, 'dsh.proxyRetryBaseDelayMs', DEFAULTS.proxyRetryBaseDelayMs, msInteger(1, 600000), 'an integer in 1..600000 (milliseconds)');
+  const proxyRetryMaxDelayMs = normalizeNumeric(raw.proxyRetryMaxDelayMs, 'dsh.proxyRetryMaxDelayMs', DEFAULTS.proxyRetryMaxDelayMs, msInteger(1, 600000), 'an integer in 1..600000 (milliseconds)');
+  const proxyRetryJitterRatio = normalizeNumeric(raw.proxyRetryJitterRatio, 'dsh.proxyRetryJitterRatio', DEFAULTS.proxyRetryJitterRatio, unitRatio, 'a finite number in 0..1');
+  const proxyRetryMinWakeDelayMs = normalizeNumeric(raw.proxyRetryMinWakeDelayMs, 'dsh.proxyRetryMinWakeDelayMs', DEFAULTS.proxyRetryMinWakeDelayMs, msInteger(0, 600000), 'an integer in 0..600000 (milliseconds)');
+  const proxyExchangeTimeoutMs = normalizeNumeric(raw.proxyExchangeTimeoutMs, 'dsh.proxyExchangeTimeoutMs', DEFAULTS.proxyExchangeTimeoutMs, msInteger(1, 600000), 'an integer in 1..600000 (milliseconds)');
+  const probeBackoffMaxMs = normalizeNumeric(raw.probeBackoffMaxMs, 'dsh.probeBackoffMaxMs', DEFAULTS.probeBackoffMaxMs, msInteger(1, 600000), 'an integer in 1..600000 (milliseconds)');
+
   return {
     config: {
       host, port, autoStart, stopOnExit, extraArgs, bridgeEnabled, workspaceRootIndex,
       silenceWarning, executablePath, openInBrowser, remoteEnabled, imageFallback, shortcuts,
       externalToken, rememberLaunchToken, workspaceSwitch, proxyPort, wsTransport,
+      proxyReadyTimeoutMs, proxyRetryBaseDelayMs, proxyRetryMaxDelayMs, proxyRetryJitterRatio,
+      proxyRetryMinWakeDelayMs, proxyExchangeTimeoutMs, probeBackoffMaxMs,
     },
     errors,
   };
@@ -303,5 +366,12 @@ export function readConfig(): { config: DshConfig; errors: string[] } {
     workspaceSwitch: ws.get<string>('bridge.workspaceSwitch'),
     proxyPort: ws.get<number>('proxyPort'),
     wsTransport: ws.get<string>('wsTransport'),
+    proxyReadyTimeoutMs: ws.get<number>('proxyReadyTimeoutMs'),
+    proxyRetryBaseDelayMs: ws.get<number>('proxyRetryBaseDelayMs'),
+    proxyRetryMaxDelayMs: ws.get<number>('proxyRetryMaxDelayMs'),
+    proxyRetryJitterRatio: ws.get<number>('proxyRetryJitterRatio'),
+    proxyRetryMinWakeDelayMs: ws.get<number>('proxyRetryMinWakeDelayMs'),
+    proxyExchangeTimeoutMs: ws.get<number>('proxyExchangeTimeoutMs'),
+    probeBackoffMaxMs: ws.get<number>('probeBackoffMaxMs'),
   });
 }
