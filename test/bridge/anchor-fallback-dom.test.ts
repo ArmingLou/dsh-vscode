@@ -82,7 +82,17 @@ class ElementStub {
     while (cur) { if (cur === this) return true; cur = cur.parentElement; }
     return false;
   }
-  closest(): ElementStub | null { return null; }
+  closest(selector?: string): ElementStub | null {
+    const sel = selector || '';
+    if (sel.indexOf('aria-haspopup') !== -1) {
+      let cur: ElementStub | null = this;
+      while (cur) {
+        if (cur.tagName === 'BUTTON' || cur.hasAttribute('aria-haspopup') || cur.hasAttribute('aria-expanded')) return cur;
+        cur = cur.parentElement;
+      }
+    }
+    return null;
+  }
   querySelectorAll(selector: string): ElementStub[] {
     const out: ElementStub[] = [];
     const walk = (node: ElementStub): void => {
@@ -142,6 +152,8 @@ interface AnchorBridge {
   timers: FakeTimer[];
   pendingTimers: () => FakeTimer[];
   runNextTimer: () => FakeTimer;
+  setPointTarget: (el: ElementStub | null) => void;
+  dispatch: (type: string, event: Record<string, any>) => void;
   cleanup: () => void;
 }
 
@@ -207,21 +219,32 @@ function loadAnchorBridge(opts: { supportsAnchor: boolean }): AnchorBridge {
     visit(documentElement);
     return out;
   };
+  const docListeners = new Map<string, Array<(ev: any) => void>>();
+  const winListeners = new Map<string, Array<(ev: any) => void>>();
+  let pointTarget: ElementStub | null = null;
   const fakeDocument: Record<string, any> = {
     documentElement,
     body,
     activeElement: null,
-    addEventListener() {},
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = docListeners.get(type) || [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
     removeEventListener() {},
     getSelection() { return null; },
-    elementFromPoint() { return null; },
+    elementFromPoint() { return pointTarget; },
     getElementById(id: string) { return walkAll().find((el) => el.id === id) ?? null; },
     querySelectorAll(selector: string) { return walkAll().filter((el) => matchesSelector(el, selector)); },
   };
   const fakeWindow: Record<string, any> = {
     __ModuleLoader__: { load() {} },
     fetch: async () => new Response('{}', { status: 200 }),
-    addEventListener() {},
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = winListeners.get(type) || [];
+      list.push(fn);
+      winListeners.set(type, list);
+    },
     removeEventListener() {},
     getSelection() { return null; },
     getComputedStyle(el: ElementStub) { return { position: el.computedPosition || 'static' }; },
@@ -269,6 +292,11 @@ function loadAnchorBridge(opts: { supportsAnchor: boolean }): AnchorBridge {
     timers,
     pendingTimers,
     runNextTimer,
+    setPointTarget(el: ElementStub | null) { pointTarget = el; },
+    dispatch(type: string, event: Record<string, any>) {
+      for (const fn of docListeners.get(type) || []) fn(event);
+      for (const fn of winListeners.get(type) || []) fn(event);
+    },
     cleanup() { rmSync(outDir, { recursive: true, force: true }); },
   };
 }
@@ -501,6 +529,151 @@ test('重试路径成功定位后应使用新鲜矩形同步 backing 并恢复�
     assert.equal(stylePx(backing, 'width'), 220);
     assert.equal(stylePx(backing, 'height'), 198);
     assert.equal(b.pendingTimers().length, 0);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test('已有真实 anchor 的菜单在 pointermove/pointerover 后位置不变', () => {
+  const b = loadAnchorBridge({ supportsAnchor: false });
+  try {
+    makeAnchor(b);
+    const menu = makeMenuWithStyleAwareRect(100, 700);
+    b.body.appendChild(menu);
+    b.fire([{ type: 'childList', addedNodes: [menu], target: b.body }]);
+    assert.equal(stylePx(menu, 'left'), 100);
+    assert.equal(stylePx(menu, 'top'), 618);
+
+    const stray = new ElementStub('div');
+    stray.baseRect = makeRect(400, 100, 80, 20);
+    b.body.appendChild(stray);
+    b.setPointTarget(stray);
+    b.dispatch('pointerover', { target: stray, clientX: 410, clientY: 110 });
+    b.dispatch('pointermove', { target: stray, clientX: 420, clientY: 120 });
+    // 模拟悬停 class 变化触发 16ms 合并全量刷新。
+    stray.setAttribute('class', 'hovered');
+    b.fire([{ type: 'attributes', target: stray, attributeName: 'class' }]);
+    assert.equal(b.pendingTimers().length, 1);
+    b.runNextTimer();
+    assert.equal(stylePx(menu, 'left'), 100, '鼠标移动不应改变真实锚定菜单位置');
+    assert.equal(stylePx(menu, 'top'), 618);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test('真实 anchor 为 0×0 包裹层时，兜底矩形快照不随 pointermove 漂移', () => {
+  const b = loadAnchorBridge({ supportsAnchor: false });
+  try {
+    makeAnchor(b, '--perm-mode', makeRect(0, 0, 0, 0));
+    const trigger = new ElementStub('button');
+    trigger.baseRect = makeRect(100, 700, 120, 32);
+    b.body.appendChild(trigger);
+    b.setPointTarget(trigger);
+    b.dispatch('pointerover', { target: trigger, clientX: 110, clientY: 710 });
+
+    const menu = makeMenuWithStyleAwareRect(100, 700);
+    b.body.appendChild(menu);
+    b.fire([{ type: 'childList', addedNodes: [menu], target: b.body }]);
+    assert.equal(stylePx(menu, 'left'), 100);
+    assert.equal(stylePx(menu, 'top'), 618);
+
+    const stray = new ElementStub('div');
+    stray.baseRect = makeRect(400, 100, 80, 20);
+    b.body.appendChild(stray);
+    b.setPointTarget(stray);
+    b.dispatch('pointerover', { target: stray, clientX: 410, clientY: 110 });
+    b.dispatch('pointermove', { target: stray, clientX: 420, clientY: 120 });
+    stray.setAttribute('class', 'hovered');
+    b.fire([{ type: 'attributes', target: stray, attributeName: 'class' }]);
+    b.runNextTimer();
+    assert.equal(stylePx(menu, 'left'), 100, '0×0 真实锚点的兜底矩形应复用首次快照');
+    assert.equal(stylePx(menu, 'top'), 618);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test('无真实 anchor 时点击坐标仅作一次性回退锚点，pointermove 不再追踪鼠标', () => {
+  const b = loadAnchorBridge({ supportsAnchor: false });
+  try {
+    const menu = new ElementStub('div');
+    menu.style.setProperty('position-anchor', 'var(--dsh-menu-anchor)');
+    menu.style.setProperty('--dsh-menu-anchor', '--menu-key');
+    menu.baseRect = makeRect(5, 5, 220, 78);
+    menu.rectResolver = () => {
+      const pos = menu.style.getPropertyValue('position');
+      const topRaw = menu.style.getPropertyValue('top');
+      const leftRaw = menu.style.getPropertyValue('left');
+      if (pos === 'fixed' && topRaw !== '' && leftRaw !== '') {
+        return makeRect(parseFloat(leftRaw), parseFloat(topRaw), 220, 78);
+      }
+      return makeRect(5, 5, 220, 78);
+    };
+    const control = new ElementStub('div');
+    control.baseRect = makeRect(100, 700, 120, 32);
+    b.body.appendChild(control);
+    b.setPointTarget(control);
+    b.dispatch('pointerdown', { target: control, clientX: 150, clientY: 720 });
+    b.dispatch('click', { target: control, clientX: 150, clientY: 720 });
+
+    b.body.appendChild(menu);
+    b.fire([{ type: 'childList', addedNodes: [menu], target: b.body }]);
+    assert.equal(stylePx(menu, 'left'), 100);
+    assert.equal(stylePx(menu, 'top'), 618);
+
+    const stray = new ElementStub('div');
+    stray.baseRect = makeRect(400, 100, 80, 20);
+    b.body.appendChild(stray);
+    b.setPointTarget(stray);
+    b.dispatch('pointerover', { target: stray, clientX: 410, clientY: 110 });
+    b.dispatch('pointermove', { target: stray, clientX: 420, clientY: 120 });
+    stray.setAttribute('class', 'hovered');
+    b.fire([{ type: 'attributes', target: stray, attributeName: 'class' }]);
+    b.runNextTimer();
+    assert.equal(stylePx(menu, 'left'), 100, '无 anchor 的一次性点击锚点不应随 pointermove 改变');
+    assert.equal(stylePx(menu, 'top'), 618);
+  } finally {
+    b.cleanup();
+  }
+});
+
+test('悬停预览卡（tips）仍允许跟随 pointermove 更新位置', () => {
+  const b = loadAnchorBridge({ supportsAnchor: false });
+  try {
+    const row1 = new ElementStub('div');
+    row1.baseRect = makeRect(100, 200, 200, 24);
+    const row2 = new ElementStub('div');
+    row2.baseRect = makeRect(100, 300, 200, 24);
+    b.body.appendChild(row1);
+    b.body.appendChild(row2);
+    const card = new ElementStub('div');
+    card.style.setProperty('position-anchor', '--row');
+    card.style.setProperty('--dsh-hover-preview-fade', '1');
+    card.baseRect = makeRect(5, 5, 180, 60);
+    card.rectResolver = () => {
+      const left = parseFloat(card.style.getPropertyValue('left'));
+      const top = parseFloat(card.style.getPropertyValue('top'));
+      if (!isNaN(left) && !isNaN(top) && card.style.getPropertyValue('position') === 'fixed') {
+        return makeRect(left, top, 180, 60);
+      }
+      return makeRect(5, 5, 180, 60);
+    };
+    b.setPointTarget(row1);
+    b.dispatch('pointerover', { target: row1, clientX: 110, clientY: 210 });
+    b.body.appendChild(card);
+    b.fire([{ type: 'childList', addedNodes: [card], target: b.body }]);
+    assert.equal(stylePx(card, 'left'), 304);
+    assert.equal(stylePx(card, 'top'), 200);
+
+    b.setPointTarget(row2);
+    b.dispatch('pointerover', { target: row2, clientX: 110, clientY: 310 });
+    b.dispatch('pointermove', { target: row2, clientX: 120, clientY: 312 });
+    row2.setAttribute('class', 'hovered');
+    b.fire([{ type: 'attributes', target: row2, attributeName: 'class' }]);
+    b.runNextTimer();
+    assert.equal(stylePx(card, 'left'), 304);
+    assert.equal(stylePx(card, 'top'), 300, '悬停 tips 应跟随新悬停行');
   } finally {
     b.cleanup();
   }

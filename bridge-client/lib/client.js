@@ -408,7 +408,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "99.0.20";
+    const BRIDGE_VERSION = "99.0.21";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -1593,9 +1593,16 @@ window.__ModuleLoader__.load({
     // VS Code（Chromium）行为零变化。
     let anchorFallbackLastTrigger = null;
     let anchorFallbackLastHovered = null;
-    // 最近一次指针位置：悬停触发的卡片可能在锚点 expando 尚未就绪/失去 hover 目标时打开，
-    // 用 elementFromPoint 以指针位置反查锚点，比“最近 pointerover 目标”更稳。
+    // 最近一次指针位置：仅悬停预览卡（HoverCard compact）允许持续跟踪鼠标；
+    // 已打开需固定锚点的浮层期间会冻结，避免鼠标移动污染锚点候选。
     let anchorFallbackPointer = { x: null, y: null };
+    // 最近一次按下/点击（一次性）的指针坐标与命中元素：无真实锚点时作为一次性回退锚点，
+    // 只随 pointerdown/click 更新，pointermove 不改变它。
+    let anchorFallbackLastPress = null;
+    // 已定位的非悬停卡浮层：存在期间冻结 pointerover/pointermove 的悬停/指针记录。
+    let anchorFallbackPinnedPopups = typeof Set === "function" ? new Set() : null;
+    // 真实锚点矩形不可用（0×0 包裹层）时的兜底元素快照：按浮层缓存，后续复用避免随指针漂移。
+    let anchorFallbackZeroRectFallback = typeof WeakMap === "function" ? new WeakMap() : null;
     let anchorFallbackScheduled = false;
     let anchorFallbackLastSync = 0;
     let anchorFallbackResizeObserver = null;
@@ -1656,7 +1663,19 @@ window.__ModuleLoader__.load({
     // 且 Menu 用 style.setProperty("anchor-name", …) 写锚点名（WebKit 会忽略该属性），
     // 只能靠「刚被点击、当前 aria-expanded/aria-haspopup 的控件」找回锚点。
     // 悬浮预览卡没有点击事件，只能靠最近一次悬停目标找回锚点（再沿祖先链找 anchorName）。
+    function hasActivePinnedAnchorPopup() {
+      if (!anchorFallbackPinnedPopups) return false;
+      for (const el of anchorFallbackPinnedPopups) {
+        if (el && el.isConnected) return true;
+        anchorFallbackPinnedPopups.delete(el);
+      }
+      return false;
+    }
+
     function rememberAnchorFallbackHover(event) {
+      // 固定锚点的浮层（菜单/选择器等）打开后冻结悬停与指针追踪：
+      // 鼠标移动只应影响悬停预览卡，不得改变已锚定浮层的位置。
+      if (hasActivePinnedAnchorPopup()) return;
       const target = event && event.target;
       if (target && target.nodeType === 1) anchorFallbackLastHovered = target;
       const x = event && event.clientX;
@@ -1681,9 +1700,20 @@ window.__ModuleLoader__.load({
     function rememberAnchorFallbackTrigger(event) {
       try {
         const target = event && event.target;
-        if (!target || typeof target.closest !== "function") return;
-        const trigger = target.closest("[aria-haspopup], [aria-expanded], button");
-        if (trigger) anchorFallbackLastTrigger = trigger;
+        if (target && typeof target.closest === "function") {
+          const trigger = target.closest("[aria-haspopup], [aria-expanded], button");
+          if (trigger) anchorFallbackLastTrigger = trigger;
+        }
+        const x = event && event.clientX;
+        const y = event && event.clientY;
+        if (typeof x === "number" && typeof y === "number" && isFinite(x) && isFinite(y)) {
+          let pointTarget = null;
+          if (typeof document.elementFromPoint === "function") {
+            try { pointTarget = document.elementFromPoint(x, y); } catch { pointTarget = null; }
+          }
+          if (!pointTarget || pointTarget.nodeType !== 1) pointTarget = target && target.nodeType === 1 ? target : null;
+          anchorFallbackLastPress = { x: x, y: y, target: pointTarget };
+        }
       } catch { /* 忽略 */ }
     }
 
@@ -1711,30 +1741,49 @@ window.__ModuleLoader__.load({
       return targets;
     }
 
-    // 解析浮层对应的锚点元素，按可靠性依次回退。
-    function resolveAnchorFallbackTarget(el) {
-      const pointTarget = hoverPointTarget(el);
+    // 解析浮层对应的锚点元素与来源：按可靠性依次回退。
+    // 关键约束：有真实锚点（显式 anchor-name / aria-controls 触发控件 / 最近点击的触发控件）时
+    // 绝不使用鼠标实时位置或最近悬停目标；无真实锚点时才允许一次性点击坐标/悬停回退。
+    function resolveAnchorFallback(el) {
       const ident = readAnchorStyleValue(el, "position-anchor", "positionAnchor");
       if (ident && ident.indexOf("var(") !== 0) {
-        // 优先用指针位置反查（悬停卡片打开时指针仍在触发行内），再退到最近事件目标。
-        const hints = [pointTarget, anchorFallbackLastHovered, anchorFallbackLastTrigger];
+        // 显式 anchor-name：只在稳定提示（触发控件/按下命中元素/悬停目标）的祖先链上找，
+        // 再全局按名扫描；不依赖鼠标实时坐标。
+        const hints = [
+          anchorFallbackLastTrigger,
+          anchorFallbackLastPress && anchorFallbackLastPress.target,
+          anchorFallbackLastHovered,
+        ];
         for (const hint of hints) {
           const byName = findElementByAnchorName(ident, hint);
-          if (byName) return byName;
+          if (byName) return { anchor: byName, pointerBased: false };
         }
       }
       const byControls = findElementByAriaControls(el.id);
-      if (byControls) return byControls;
+      if (byControls) return { anchor: byControls, pointerBased: false };
       const hoverCard = isHoverCardPopup(el);
       if (hoverCard) {
-        // 悬停卡片对锚点精度要求不高：指针下的元素本身就是触发行（或其子元素）。
-        if (pointTarget && pointTarget.isConnected) return pointTarget;
-        if (anchorFallbackLastHovered && anchorFallbackLastHovered.isConnected) return anchorFallbackLastHovered;
+        // 悬停预览卡（tips）设计上跟随鼠标：允许使用实时指针位置/最近悬停目标。
+        const pointTarget = hoverPointTarget(el);
+        if (pointTarget && pointTarget.isConnected) return { anchor: pointTarget, pointerBased: true };
+        if (anchorFallbackLastHovered && anchorFallbackLastHovered.isConnected) {
+          return { anchor: anchorFallbackLastHovered, pointerBased: true };
+        }
       }
-      if (anchorFallbackLastTrigger && anchorFallbackLastTrigger.isConnected) return anchorFallbackLastTrigger;
-      if (anchorFallbackLastHovered && anchorFallbackLastHovered.isConnected) return anchorFallbackLastHovered;
+      // 非悬停卡：优先真实触发控件（点击/键盘打开），不使用鼠标当前位置。
+      if (anchorFallbackLastTrigger && anchorFallbackLastTrigger.isConnected) {
+        return { anchor: anchorFallbackLastTrigger, pointerBased: false };
+      }
+      // 无真实锚点：使用最近一次按下/点击时的命中元素作为一次性回退锚点（pointermove 不更新）。
+      const pressTarget = anchorFallbackLastPress && anchorFallbackLastPress.target;
+      if (pressTarget && pressTarget.isConnected && !(el.contains && el.contains(pressTarget))) {
+        return { anchor: pressTarget, pointerBased: true };
+      }
+      if (anchorFallbackLastHovered && anchorFallbackLastHovered.isConnected) {
+        return { anchor: anchorFallbackLastHovered, pointerBased: true };
+      }
       const expanded = document.querySelectorAll('[aria-expanded="true"][aria-haspopup]');
-      return expanded.length === 1 ? expanded[0] : null;
+      return expanded.length === 1 ? { anchor: expanded[0], pointerBased: false } : null;
     }
 
     // 记录回退刚写入的 style 快照，供 MutationObserver 过滤自身产生的 style mutation。
@@ -1759,20 +1808,39 @@ window.__ModuleLoader__.load({
     }
 
     function applyAnchorFallbackPosition(el) {
-      const anchor = resolveAnchorFallbackTarget(el);
+      const hoverCard = isHoverCardPopup(el);
+      // 非悬停卡浮层一旦开始定位即登记为固定浮层，冻结悬停/指针追踪。
+      if (!hoverCard && anchorFallbackPinnedPopups) {
+        try { anchorFallbackPinnedPopups.add(el); } catch { /* 忽略 */ }
+      }
+      const resolved = resolveAnchorFallback(el);
+      const anchor = resolved && resolved.anchor;
+      const pointerBased = !!(resolved && resolved.pointerBased);
       if (!anchor || !el.isConnected) return false;
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return false;
       let anchorRect = anchor.getBoundingClientRect();
-      // 锚点容器可能只是包裹一层脱离文档流的子节点（自身 0×0）：依次退回指针下的元素、
-      // 最近悬停目标，取第一个有实际尺寸的矩形；都拿不到才按 0×0 处理（会被夹到边距）。
+      // 锚点容器可能只是包裹一层脱离文档流的子节点（自身 0×0）：
+      //  - 指针来源锚点（悬停卡/无真实锚点一次性点击）：按指针命中/悬停目标兜底；
+      //  - 真实锚点：兜底元素按浮层缓存一次，后续复用，避免鼠标移动时兜底矩形跟着漂移。
       if (!isUsableAnchorRect(anchorRect)) {
-        const fallbacks = [hoverPointTarget(el), anchorFallbackLastHovered];
+        let fallbacks = null;
+        const cached = anchorFallbackZeroRectFallback ? anchorFallbackZeroRectFallback.get(el) : null;
+        if (!pointerBased && cached && cached.anchor === anchor) {
+          fallbacks = [cached.candidate];
+        } else if (pointerBased) {
+          fallbacks = [hoverPointTarget(el), anchorFallbackLastHovered, anchorFallbackLastPress && anchorFallbackLastPress.target];
+        } else {
+          fallbacks = [anchorFallbackLastHovered, anchorFallbackLastTrigger, anchorFallbackLastPress && anchorFallbackLastPress.target];
+        }
         for (const candidate of fallbacks) {
           if (!candidate || !candidate.isConnected) continue;
           const candidateRect = candidate.getBoundingClientRect();
           if (isUsableAnchorRect(candidateRect)) {
             anchorRect = candidateRect;
+            if (!pointerBased && anchorFallbackZeroRectFallback) {
+              try { anchorFallbackZeroRectFallback.set(el, { anchor: anchor, candidate: candidate }); } catch { /* 忽略 */ }
+            }
             break;
           }
         }
@@ -1780,7 +1848,6 @@ window.__ModuleLoader__.load({
       // 悬浮预览卡（HoverCard compact）在 Chromium 里贴在行的右/左侧（position-area），
       // 默认按“下方”回退会盖住下一行；用其自带的 --dsh-hover-preview-fade 标记识别，
       // 优先贴在右侧（右侧放不下自动翻到左侧）。
-      const hoverCard = isHoverCardPopup(el);
       const sideHint = el.getAttribute("data-anchor-side") || (hoverCard ? "right" : "");
       const alignHint = el.getAttribute("data-anchor-align") || "";
       const placement = resolveAnchoredPlacement({

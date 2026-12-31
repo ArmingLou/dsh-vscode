@@ -1,3 +1,16 @@
+## [99.0.21] - 2026-12-31
+
+### 修复（RSCode/WebKit 下 Permission Mode 二级弹窗随鼠标移动漂移）
+
+- **现象**：RSCode（WebKit webview）中 Permission Mode 二级弹窗打开且初始位置正确，但鼠标移动后位置持续漂移；Chrome 原生 CSS Anchor Positioning 正常。
+- **根因**：WebKit 不支持 CSS Anchor Positioning，`bridge-client` 的 JS 锚点回退在 `pointerover`/`pointermove` 捕获监听中持续更新最近悬停目标与指针坐标；当浮层 `position-anchor` 为 `var(...)`（被跳过按名查找）、真实锚点未命中、触发控件已卸载或锚点包裹层为 0×0 时，`resolveAnchorFallback` 与 0×0 兜底矩形会改用实时指针/最近悬停目标作为锚点，鼠标悬停引发 class 属性变化触发 16ms 合并全量刷新后，浮层按新指针位置重算坐标导致漂移。
+- **修复**：
+  - `bridge-client/lib/client.js` 将锚点解析拆分为 `resolveAnchorFallback` 返回 `{ anchor, pointerBased }`：显式 `anchor-name`、`aria-controls` 触发控件与最近点击触发控件视为真实锚点，仅使用稳定元素，不依赖鼠标实时位置；非悬停卡浮层才可使用最近一次 `pointerdown`/`click` 记录的一次性回退锚点（新增 `anchorFallbackLastPress`）。
+  - 已定位的非悬停卡浮层登记进 `anchorFallbackPinnedPopups`，存在期间冻结 `pointerover`/`pointermove` 的悬停与指针记录；悬停预览卡（`--dsh-hover-preview-fade`）保持原有跟随鼠标设计。点击/按下仍记录触发控件，保证二级菜单在已打开菜单内点击时能锚定新触发控件。
+  - 真实锚点矩形不可用（0×0 包裹层）时的兜底元素按浮层缓存于 `anchorFallbackZeroRectFallback`，后续刷新复用首次快照，不随指针漂移；几何缓存与 16ms 合并机制保持不变，Chrome 原生支持锚点时仍不安装任何监听/观察器。
+  - `test/bridge/anchor-fallback-dom.test.ts` 新增 4 项回归：真实 anchor 菜单指针移动后位置不变、0×0 真实锚点兜底快照不漂移、无 anchor 一次性点击锚点不被 pointermove 追踪、悬停预览卡仍跟随指针；测试 DOM 桩补充事件监听分发与 `elementFromPoint` 注入。
+- 版本同步 bump 至 99.0.21（`package.json`、`package-lock.json`、`bridge-client/package.json`、`bridge-client/lib/client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.20] - 2026-12-31
 
 ### 修复（RSCode/WebKit 下 Permission Mode 二级菜单卡死：锚点回退防自激与增量重定位）
