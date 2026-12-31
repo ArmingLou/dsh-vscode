@@ -1,3 +1,29 @@
+## [99.0.20] - 2026-12-31
+
+### 修复（RSCode/WebKit 下 Permission Mode 二级菜单卡死：锚点回退防自激与增量重定位）
+
+- **现象**：RSCode（WebKit webview）中点击 DSH Web 子代理会话「会话 · Always Ask」→ Permission Mode 二级菜单后界面卡死；独立 Chrome 正常。
+- **根因**：WebKit 不支持 CSS Anchor Positioning，`bridge-client` 注入 JS 锚点回退。二级 pane 替换时 MutationObserver 同步处理 childList 与 style/class 属性变更，回退自身写入 `!important` 内联样式/visibility 又再次触发观察器，叠加 ResizeObserver 与 16ms 全量重排，在 WKWebView 主线程形成高频自激；Chrome 原生支持锚点定位不安装回退。
+- **修复**：
+  - `bridge-client/lib/client.js` 锚点回退增加重入保护（`anchorFallbackInFlush`）与定时器合并；回退自身 style 写入记录快照，MutationObserver 精确忽略对应 style mutation（`isAnchorFallbackSelfStyleMutation`）。
+  - 属性变化分流：命中可见候选浮层（含 aria-controls 关联 popup）时同步定位避免首帧闪烁；容器属性变更仅做目标子树 16ms 合并定向刷新；锚点自身、祖先容器、body/html 的 class/style/hidden/inert/open 变化触发 16ms 合并全量刷新，兜底布局位移。
+  - 新增节点同步增量定位并向上查找候选浮层祖先（短路内联锚点标记、限制 12 层，避免流式输出热路径整页查询），二级 pane 替换（菜单高度 78→198）在绘制前按新尺寸重定位；childList 同步分支无条件刷新 backing，单独晚挂载的 `data-menu-backing` 同帧对齐。
+  - 几何缓存（`isSameAnchorFallbackGeometry`，0.5px 阈值）在内容/锚点/视口未变时跳过全部写入；菜单定位写入新坐标后重新测量矩形再同步 `data-menu-backing`（含失败重试成功路径），避免旧 rect 导致持久错位；visibility hidden/reveal 仅在首次出现执行并纳管快照；失败重试去重；Chrome 原生支持锚点定位时不安装任何监听/观察器。
+  - `bridge-client/lib/core.js` 新增纯函数 `isAnchorFallbackSelfStyleMutation`、`isSameAnchorFallbackGeometry`；`test/bridge/core.test.ts` 新增二级 pane 替换回归用例（78→198 重定位、自身 style 过滤、仅同步增量不全量）；新增 `test/bridge/anchor-fallback-dom.test.ts` 最小 DOM 桩集成回归（Chrome 不安装、自身 style 批次零调度、pane 替换同步重定位、属性刷新策略含仅锚点 class 位移、单独 backing 挂载、重试路径 backing 对齐）。
+- 版本同步 bump 至 99.0.20（`package.json`、`package-lock.json`、`bridge-client/package.json`、`bridge-client/lib/client.js` 的 `BRIDGE_VERSION`）。
+
+## [99.0.19] - 2026-12-31
+
+### 修复（设置 schema 整数约束对齐 / 会话 Cookie 异步保存乱序 / 文档统计）
+
+- **设置 schema 补齐 `multipleOf: 1`**：`package.json` 中需要整数的数值设置项（`dsh.port`、`dsh.workspaceRootIndex`、`dsh.proxyPort`、`dsh.proxyReadyTimeoutMs`、`dsh.proxyRetryBaseDelayMs`、`dsh.proxyRetryMaxDelayMs`、`dsh.proxyRetryMinWakeDelayMs`、`dsh.proxyExchangeTimeoutMs`、`dsh.probeBackoffMaxMs`）补充 `multipleOf: 1`，与 `src/config.ts` 运行时 `Number.isInteger` 校验一致，避免配置界面放行小数而运行时拒绝并回退默认；`dsh.proxyRetryJitterRatio` 为 0..1 比例，保持允许小数不加整数约束。`test/package.test.ts` 增加 schema 与运行时交叉断言。
+- **会话 Cookie 异步保存乱序防护**：
+  - 新增 `src/service/cookie-store.ts` 的 `createSerializedSessionCookieStore`，按 authority 串行化 `save`/`clear` 并维护代次序号：排队中的旧写入被更新操作取代时跳过，已开始的旧 `save` 慢返回时新写入排在其后执行；`clear` 也排在在飞 `save` 之后并 fence 旧回写；`src/extension.ts` 的 `cookieStore` 接入该封装。
+  - `src/service/manager.ts` 的 `persistSessionCookie` / `forgetSessionCookie` 增加按 authority 的串行队列与代次：旧 `save` 晚返回或被更新 `save`/`clear` 取代时不更新 `lastPersistedCookie` 镜像，`forget` 同步递增代次并清镜像（后续同值保存不被去重误吞），最终存储始终为最新值或已清除。
+  - 新增 `test/cookie-store.test.ts` 4 项与 `test/manager.test.ts` 4 项测试，模拟旧 `save` 慢返回/排队中被取代/`forget` fence/`forget` 后同值再保存，断言最终存储为新值且操作顺序正确。
+- **测试**：全量 625 项测试通过（含本轮新增 9 项：`cookie-store` 4 项、`manager` 4 项、`package` 1 项）。
+- 版本同步 bump 至 99.0.19（`package.json`、`package-lock.json`、`bridge-client/package.json`、`bridge-client/lib/client.js` 的 `BRIDGE_VERSION`）。
+
 ## [99.0.18] - 2026-12-30
 
 ### 优化（面板嵌入代理持续退避重试 / 探针错峰 / 交换超时与持久化 Cookie 快路径）
@@ -9,7 +35,7 @@
 - **交换超时与错误分类**：`src/service/proxy.ts` 新增选项 `exchangeTimeoutMs`（默认 5000ms，manager 透传可配置 `proxyExchangeTimeoutMs`）；超时主动销毁请求并抛出可重试的 `ProxyExchangeError`（`timeout`/`unauthorized`/`http`/`no_cookie`/`network`/`no_token`，均标记 `retryable=true`），`setToken` 失败同样带错误分类，成功清空最近错误；失败交由 `ensureProxy` 退避重试直至窗口截止。
 - **持久化 Cookie 复用与刷新回调**：保留多窗口独立 peer/新 `lastLaunchToken` 语义；仅在无新令牌，或 exchange 连续失败（401/超时）且存在持久化 sessionCookie 时，先用轻量探测校验 Cookie，每个连接窗口仅尝试一次 `initialCookie` 快路径，失效/未确认则回落令牌 exchange；`DshProxy` 新增 `onCookieRefreshed` 回调，在 start/`setToken`/转发 401 自动重新交换导致 Cookie 变化时通知 manager 重新持久化（同值去重、stop/dispose/代次失效后忽略，回调异常不影响转发，防循环/泄漏）。
 - **令牌热更新与 proxyKey 统一**：抽取 `proxyKeyFor` 统一 key 格式（含 `@ws=` 后缀）；同一目标与传输方式下令牌轮换调用 `setToken` 热更新并刷新 `proxyKey`/持久化 Cookie，失败则回落重建。
-- **测试**：`test/manager.test.ts` 新增 14 项、`test/proxy.test.ts` 新增 6 项、`test/config.test.ts` 新增 2 项、`test/package.test.ts` 新增 1 项，覆盖持续重试/退避时序/deadline 失败不登记/探针退避与事件唤醒/stop、child 退出、dispose 取消不复活/single-flight/真实 Cookie 快路径与轻量校验/刷新回调去重与过期忽略/令牌热更新/数值配置 0、负、NaN、Infinity 校验/schema 默认值；全量 608 项测试通过。
+- **测试**：`test/manager.test.ts` 新增 14 项、`test/proxy.test.ts` 新增 6 项、`test/config.test.ts` 新增 2 项、`test/package.test.ts` 新增 1 项，覆盖持续重试/退避时序/deadline 失败不登记/探针退避与事件唤醒/stop、child 退出、dispose 取消不复活/single-flight/真实 Cookie 快路径与轻量校验/刷新回调去重与过期忽略/令牌热更新/数值配置 0、负、NaN、Infinity 校验/schema 默认值；全量 625 项测试通过。
 - 版本同步 bump 至 99.0.18（`package.json`、`package-lock.json`、`bridge-client/package.json`、`bridge-client/lib/client.js` 的 `BRIDGE_VERSION`）。
 
 ## [99.0.17] - 2026-12-30

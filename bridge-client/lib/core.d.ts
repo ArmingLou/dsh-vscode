@@ -374,3 +374,13 @@ export function planAnchorFallbackFlush(records: AnchorMutationSummary[]): { syn
 
 /** 锚点矩形是否可用（宽、高都必须 > 0）；单轴为 0 时需退回更可靠的锚点 */
 export function isUsableAnchorRect(rect: { width: number; height: number } | null | undefined): boolean;
+
+/** 判断 style 属性 mutation 是否正好等于回退自身刚写完的快照（完全一致才可忽略） */
+export function isAnchorFallbackSelfStyleMutation(expected: string | undefined, current: string | undefined): boolean;
+
+/** 判断两次回退定位的几何输入是否可视为相同（默认 0.5px 阈值） */
+export function isSameAnchorFallbackGeometry(
+  a: Record<string, unknown> | null | undefined,
+  b: Record<string, unknown> | null | undefined,
+  tolerance?: number,
+): boolean;

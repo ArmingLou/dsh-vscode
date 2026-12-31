@@ -4431,3 +4431,155 @@ test('T-C enterReady 并发 stop：registerSelf await 期间停止 → 撤销使
   assert.ok((h.child?.killed.length ?? 0) > 0, '自启子进程应被停止');
   h.manager.dispose();
 });
+
+// —— 99.0.19 会话 Cookie 异步保存乱序防护（按 authority 串行 + 代次；clear 也 fence 在飞 save）——
+interface CookieInternals {
+  persistSessionCookie(cookie: string): Promise<void>;
+  forgetSessionCookie(): Promise<void>;
+  lastPersistedCookie: { authority: string; cookie: string } | null;
+}
+
+function cookieInternals(manager: ServiceManager): CookieInternals {
+  return manager as unknown as CookieInternals;
+}
+
+test('cookie 乱序防护：旧 save 慢返回不覆盖新 cookie，最终存储为新值', async () => {
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>((r) => { releaseOld = r; });
+  let oldStarted = false;
+  const saved: string[] = [];
+  const jar = new Map<string, string>();
+  const h = makeHarness(undefined, {
+    cookieStore: {
+      load: (host, port) => jar.get(`${host}:${port}`) ?? null,
+      save: async (host, port, cookie) => {
+        saved.push(cookie);
+        if (cookie === 'dsh-auth-old=1') {
+          oldStarted = true;
+          await oldGate; // 旧 save 慢返回：落盘发生在 resolve 之后
+        }
+        jar.set(`${host}:${port}`, cookie);
+      },
+      clear: (host, port) => { jar.delete(`${host}:${port}`); },
+    },
+  });
+  const internals = cookieInternals(h.manager);
+  const pOld = internals.persistSessionCookie('dsh-auth-old=1');
+  const deadline = Date.now() + 500;
+  while (!oldStarted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(oldStarted, '旧 save 应已开始');
+  const pNew = internals.persistSessionCookie('dsh-auth-new=2');
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(saved, ['dsh-auth-old=1'], '新 save 必须等待旧 save settle 后才执行');
+  releaseOld();
+  await Promise.all([pOld, pNew]);
+  assert.equal(jar.get('127.0.0.1:3080'), 'dsh-auth-new=2', '最终存储应为新 cookie，旧 save 不得覆盖');
+  assert.deepEqual(saved, ['dsh-auth-old=1', 'dsh-auth-new=2']);
+  assert.deepEqual(internals.lastPersistedCookie, { authority: '127.0.0.1:3080', cookie: 'dsh-auth-new=2' });
+  h.manager.dispose();
+});
+
+test('cookie 乱序防护：在飞首写期间连续保存，排队中被取代的中间值直接跳过', async () => {
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+  let firstStarted = false;
+  const saved: string[] = [];
+  const jar = new Map<string, string>();
+  const h = makeHarness(undefined, {
+    cookieStore: {
+      load: (host, port) => jar.get(`${host}:${port}`) ?? null,
+      save: async (host, port, cookie) => {
+        saved.push(cookie);
+        if (cookie === 'v0') {
+          firstStarted = true;
+          await firstGate;
+        }
+        jar.set(`${host}:${port}`, cookie);
+      },
+      clear: (host, port) => { jar.delete(`${host}:${port}`); },
+    },
+  });
+  const internals = cookieInternals(h.manager);
+  const p0 = internals.persistSessionCookie('v0');
+  const deadline = Date.now() + 500;
+  while (!firstStarted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(firstStarted);
+  const p1 = internals.persistSessionCookie('v1'); // 排队期间被 v2 取代
+  const p2 = internals.persistSessionCookie('v2');
+  releaseFirst();
+  await Promise.all([p0, p1, p2]);
+  assert.deepEqual(saved, ['v0', 'v2'], '被取代的 v1 不应落盘');
+  assert.equal(jar.get('127.0.0.1:3080'), 'v2');
+  h.manager.dispose();
+});
+
+test('cookie 乱序防护：forget 排在在飞 save 之后并 fence 旧 save 回写，最终为已清除', async () => {
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>((r) => { releaseOld = r; });
+  let oldStarted = false;
+  const events: string[] = [];
+  const jar = new Map<string, string>();
+  const h = makeHarness(undefined, {
+    cookieStore: {
+      load: (host, port) => jar.get(`${host}:${port}`) ?? null,
+      save: async (host, port, cookie) => {
+        events.push('save-start');
+        oldStarted = true;
+        await oldGate;
+        jar.set(`${host}:${port}`, cookie);
+        events.push('save-end');
+      },
+      clear: async (host, port) => {
+        events.push('clear-start');
+        jar.delete(`${host}:${port}`);
+        events.push('clear-end');
+      },
+    },
+  });
+  const internals = cookieInternals(h.manager);
+  const pSave = internals.persistSessionCookie('dsh-auth-old=1');
+  const deadline = Date.now() + 500;
+  while (!oldStarted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(oldStarted);
+  const pForget = internals.forgetSessionCookie();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, ['save-start'], 'clear 必须等待在飞 save settle 后执行');
+  releaseOld();
+  await Promise.all([pSave, pForget]);
+  assert.equal(jar.has('127.0.0.1:3080'), false, 'fence 后最终应已清除，旧 save 不得留下值');
+  assert.deepEqual(events, ['save-start', 'save-end', 'clear-start', 'clear-end']);
+  assert.equal(internals.lastPersistedCookie, null, '清除后镜像应为空');
+  h.manager.dispose();
+});
+
+test('cookie 乱序防护：forget 后在飞旧 save 不更新镜像，后续同值新 save 不被去重误吞', async () => {
+  let releaseOld!: () => void;
+  const oldGate = new Promise<void>((r) => { releaseOld = r; });
+  let oldStarted = false;
+  const jar = new Map<string, string>();
+  const h = makeHarness(undefined, {
+    cookieStore: {
+      load: (host, port) => jar.get(`${host}:${port}`) ?? null,
+      save: async (host, port, cookie) => {
+        if (cookie === 'dsh-auth-same=1' && !oldStarted) {
+          oldStarted = true;
+          await oldGate;
+        }
+        jar.set(`${host}:${port}`, cookie);
+      },
+      clear: (host, port) => { jar.delete(`${host}:${port}`); },
+    },
+  });
+  const internals = cookieInternals(h.manager);
+  const pOld = internals.persistSessionCookie('dsh-auth-same=1');
+  const deadline = Date.now() + 500;
+  while (!oldStarted && Date.now() < deadline) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(oldStarted);
+  const pForget = internals.forgetSessionCookie();
+  const pAgain = internals.persistSessionCookie('dsh-auth-same=1'); // 同一值：不得被 lastPersistedCookie 去重吞掉
+  releaseOld();
+  await Promise.all([pOld, pForget, pAgain]);
+  assert.equal(jar.get('127.0.0.1:3080'), 'dsh-auth-same=1', 'forget 后的新保存应最终落盘');
+  assert.deepEqual(internals.lastPersistedCookie, { authority: '127.0.0.1:3080', cookie: 'dsh-auth-same=1' });
+  h.manager.dispose();
+});

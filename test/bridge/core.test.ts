@@ -44,6 +44,8 @@ import {
   ANCHOR_FALLBACK_GAP,
   planAnchorFallbackFlush,
   isUsableAnchorRect,
+  isAnchorFallbackSelfStyleMutation,
+  isSameAnchorFallbackGeometry,
 } from '../../bridge-client/lib/core.js';
 
 test('isAllowedExternalUrl 仅放行 http/https', () => {
@@ -853,4 +855,60 @@ test('isUsableAnchorRect：单轴为 0 的锚点矩形不可用（悬停卡片�
   assert.equal(isUsableAnchorRect(null), false);
   assert.equal(isUsableAnchorRect(undefined), false);
   assert.equal(isUsableAnchorRect({ width: Number.NaN, height: 10 }), false);
+});
+
+test('isAnchorFallbackSelfStyleMutation：仅自身写入快照完全一致时忽略', () => {
+  const wrote = 'position: fixed !important; top: 323px !important;';
+  assert.equal(isAnchorFallbackSelfStyleMutation(wrote, wrote), true);
+  // 外部又改了 style（React 重渲染/其他代码）：must not ignore
+  assert.equal(isAnchorFallbackSelfStyleMutation(wrote, wrote + ' color: red;'), false);
+  // 未记录过快照（不是回退写入）或空快照
+  assert.equal(isAnchorFallbackSelfStyleMutation(undefined, ''), false);
+  assert.equal(isAnchorFallbackSelfStyleMutation(wrote, undefined), false);
+  assert.equal(isAnchorFallbackSelfStyleMutation('', ''), true);
+});
+
+test('isSameAnchorFallbackGeometry：亚像素相同视为未变，尺寸变化必须重定位', () => {
+  const base = {
+    anchorLeft: 100, anchorTop: 350, anchorRight: 180, anchorBottom: 382,
+    popupWidth: 220, popupHeight: 78, viewportWidth: 1280, viewportHeight: 800, minWidth: 80,
+  };
+  assert.equal(isSameAnchorFallbackGeometry(base, { ...base, anchorLeft: 100.4, popupHeight: 78.3 }), true);
+  assert.equal(isSameAnchorFallbackGeometry(base, { ...base, popupHeight: 198 }), false);
+  assert.equal(isSameAnchorFallbackGeometry(base, { ...base, anchorTop: 351 }), false);
+  assert.equal(isSameAnchorFallbackGeometry(base, { ...base, minWidth: 81 }), false);
+  assert.equal(isSameAnchorFallbackGeometry(null as unknown as typeof base, base), false);
+});
+
+test('regression：Permission Mode 二级 pane 替换（78→198）触发上贴重定位且仅同步增量', () => {
+  // 二级 pane 替换：旧 2 行（高 78）换成 6 行（高 198），侧边 top + end 对齐。
+  const anchor = { left: 900, top: 350, right: 980, bottom: 382, width: 80, height: 32 };
+  const viewport = { width: 1280, height: 800 };
+  const before = resolveAnchoredPlacement({
+    anchor, popup: { width: 220, height: 78 }, viewport, side: 'top', align: 'end',
+  });
+  const after = resolveAnchoredPlacement({
+    anchor, popup: { width: 220, height: 198 }, viewport, side: 'top', align: 'end',
+  });
+  assert.equal(before.top, 350 - 4 - 78);
+  assert.equal(after.top, 350 - 4 - 198);
+  assert.notEqual(before.top, after.top);
+  // 几何缓存识别尺寸变化，不会被误判为“未变”而跳过重定位/backing 同步。
+  const g1 = {
+    anchorLeft: anchor.left, anchorTop: anchor.top, anchorRight: anchor.right, anchorBottom: anchor.bottom,
+    popupWidth: 220, popupHeight: 78, viewportWidth: 1280, viewportHeight: 800, minWidth: -1,
+  };
+  const g2 = { ...g1, popupHeight: 198 };
+  assert.equal(isSameAnchorFallbackGeometry(g1, g1), true);
+  assert.equal(isSameAnchorFallbackGeometry(g1, g2), false);
+  // 仅新增 pane 行 + 自身写入 style 的 mutation：过滤后只同步增量，不排异步全量。
+  const wroteStyle = 'position: fixed !important; top: 268px !important;';
+  const records = [
+    { type: 'childList', addedElementCount: 4 },
+    { type: 'attributes', attributeName: 'style', selfSnapshot: wroteStyle, currentStyle: wroteStyle },
+  ];
+  const effective = records
+    .filter((r) => r.type === 'childList' || !(r.attributeName === 'style' && isAnchorFallbackSelfStyleMutation(r.selfSnapshot, r.currentStyle)))
+    .map((r) => (r.type === 'childList' ? { type: 'childList', addedElementCount: r.addedElementCount } : { type: 'attributes' }));
+  assert.deepEqual(planAnchorFallbackFlush(effective), { sync: true, full: false });
 });

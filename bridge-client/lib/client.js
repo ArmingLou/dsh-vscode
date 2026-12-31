@@ -408,7 +408,7 @@ window.__ModuleLoader__.load({
     }
 
     // 桥接包版本（与插件版本统一，随包发布；安装器按「版本不一致或 client.js 内容不一致」强制重装）
-    const BRIDGE_VERSION = "99.0.18";
+    const BRIDGE_VERSION = "99.0.20";
 
     // —— 剪贴板写桥接：VS Code webview 对跨源 iframe 的 navigator.clipboard.writeText 有权限拦截 ——
     // 背景：即使 iframe 声明 allow="clipboard-write"，VS Code（Electron）仍会拒绝写入
@@ -1599,11 +1599,21 @@ window.__ModuleLoader__.load({
     let anchorFallbackScheduled = false;
     let anchorFallbackLastSync = 0;
     let anchorFallbackResizeObserver = null;
+    let anchorFallbackInFlush = false;
+    let anchorFallbackFlushAgain = false;
+    let anchorFallbackPendingFull = false;
+    let anchorFallbackPendingTargets = [];
     const anchorFallbackObserved = typeof WeakSet === "function" ? new WeakSet() : null;
     // 首帧防闪：新浮层在完成第一次定位前先 visibility:hidden（MutationObserver 微任务
     // 早于绘制，隐藏与显示可能同一次任务内完成，正常路径用户看不到任何隐藏过程）。
     const anchorFallbackGuard = typeof WeakMap === "function" ? new WeakMap() : null;
     const anchorFallbackSeen = typeof WeakSet === "function" ? new WeakSet() : null;
+    // 自有 style 写入快照：MutationObserver 会观察 style，回退自身写入不应再触发定位。
+    const anchorFallbackSelfStyle = typeof WeakMap === "function" ? new WeakMap() : null;
+    // 上次定位几何缓存：内容/锚点/视口未变时跳过写入，避免重复 style mutation 与重排。
+    const anchorFallbackGeometry = typeof WeakMap === "function" ? new WeakMap() : null;
+    // 定位失败重试去重：同一元素只保留一条重试链。
+    const anchorFallbackRetrying = typeof WeakSet === "function" ? new WeakSet() : null;
 
     // 读元素的锚点相关内联样式：先读标准 CSS 属性；WebKit 不识别这两个属性时，
     // React 的 style={{ positionAnchor, anchorName }} 会退化成 CSSStyleDeclaration
@@ -1727,11 +1737,18 @@ window.__ModuleLoader__.load({
       return expanded.length === 1 ? expanded[0] : null;
     }
 
+    // 记录回退刚写入的 style 快照，供 MutationObserver 过滤自身产生的 style mutation。
+    function markAnchorFallbackStyleWrite(el) {
+      if (!anchorFallbackSelfStyle || !el) return;
+      try { anchorFallbackSelfStyle.set(el, el.getAttribute("style") || ""); } catch { /* 忽略 */ }
+    }
+
     // 只在值确实变化时写入：MutationObserver 会观察 style，重复写入会自激成死循环。
     function setAnchorFallbackStyle(el, prop, value) {
       try {
         if (el.style.getPropertyValue(prop) === value && el.style.getPropertyPriority(prop) === "important") return;
         el.style.setProperty(prop, value, "important");
+        markAnchorFallbackStyleWrite(el);
       } catch { /* 忽略单条写入失败 */ }
     }
 
@@ -1764,6 +1781,8 @@ window.__ModuleLoader__.load({
       // 默认按“下方”回退会盖住下一行；用其自带的 --dsh-hover-preview-fade 标记识别，
       // 优先贴在右侧（右侧放不下自动翻到左侧）。
       const hoverCard = isHoverCardPopup(el);
+      const sideHint = el.getAttribute("data-anchor-side") || (hoverCard ? "right" : "");
+      const alignHint = el.getAttribute("data-anchor-align") || "";
       const placement = resolveAnchoredPlacement({
         anchor: {
           left: anchorRect.left, top: anchorRect.top,
@@ -1772,9 +1791,28 @@ window.__ModuleLoader__.load({
         },
         popup: { width: rect.width, height: rect.height },
         viewport: { width: window.innerWidth, height: window.innerHeight },
-        side: el.getAttribute("data-anchor-side") || (hoverCard ? "right" : ""),
-        align: el.getAttribute("data-anchor-align") || "",
+        side: sideHint,
+        align: alignHint,
       });
+      const matchWidth = el.hasAttribute("data-match-anchor-width") && anchorRect.width > 0;
+      const cap = Math.max(0, window.innerWidth - 2 * ANCHOR_FALLBACK_MARGIN);
+      const minWidth = matchWidth ? Math.min(anchorRect.width, cap) : -1;
+      const geometry = {
+        anchorLeft: anchorRect.left, anchorTop: anchorRect.top,
+        anchorRight: anchorRect.right, anchorBottom: anchorRect.bottom,
+        popupWidth: rect.width, popupHeight: rect.height,
+        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight,
+        minWidth: minWidth, sideHint: sideHint, alignHint: alignHint,
+      };
+      const previous = anchorFallbackGeometry ? anchorFallbackGeometry.get(el) : null;
+      // 几何未变且回退样式仍在：跳过全部写入（二级菜单仍保持原位时可零 mutation）。
+      if (previous && previous.sideHint === sideHint && previous.alignHint === alignHint
+        && previous.minWidth === minWidth && isSameAnchorFallbackGeometry(previous, geometry)
+        && el.style.getPropertyValue("position") === "fixed"
+        && el.style.getPropertyPriority("position") === "important") {
+        applyAnchorFallbackMenuBackings(el);
+        return true;
+      }
       setAnchorFallbackStyle(el, "position", "fixed");
       setAnchorFallbackStyle(el, "top", placement.top + "px");
       setAnchorFallbackStyle(el, "left", placement.left + "px");
@@ -1783,11 +1821,43 @@ window.__ModuleLoader__.load({
       setAnchorFallbackStyle(el, "margin", "0");
       // DSH 用 anchor-size(width) 让菜单与触发按钮等宽，WebKit 会丢弃该声明，
       // 这里按锚点宽度补一个 min-width（不超视口，避免横向溢出）。
-      if (el.hasAttribute("data-match-anchor-width") && anchorRect.width > 0) {
-        const cap = Math.max(0, window.innerWidth - 2 * ANCHOR_FALLBACK_MARGIN);
-        setAnchorFallbackStyle(el, "min-width", Math.min(anchorRect.width, cap) + "px");
-      }
+      if (matchWidth) setAnchorFallbackStyle(el, "min-width", minWidth + "px");
+      if (anchorFallbackGeometry) anchorFallbackGeometry.set(el, geometry);
+      // 菜单定位写入新 top/left 后重新测量矩形，再同步 backing，避免用写入前的旧 rect 造成错位。
+      applyAnchorFallbackMenuBackings(el);
       return true;
+    }
+
+    // 把背景覆盖到菜单矩形上（rect 由调用方一次性测好，避免重复 getBoundingClientRect）。
+    function applyAnchorFallbackBackingRect(el, rect) {
+      if (!rect || (rect.width === 0 && rect.height === 0)) return;
+      setAnchorFallbackStyle(el, "position", "fixed");
+      setAnchorFallbackStyle(el, "left", rect.left + "px");
+      setAnchorFallbackStyle(el, "top", rect.top + "px");
+      setAnchorFallbackStyle(el, "width", rect.width + "px");
+      setAnchorFallbackStyle(el, "height", rect.height + "px");
+      setAnchorFallbackStyle(el, "right", "auto");
+      setAnchorFallbackStyle(el, "bottom", "auto");
+    }
+
+    // 按共享 --dsh-menu-anchor 找到对应 backing 并覆盖到给定菜单矩形（菜单定位时同帧完成）。
+    function applyAnchorFallbackBackingsForMenu(menu, rect) {
+      const key = menu.style.getPropertyValue("--dsh-menu-anchor");
+      if (!key) return;
+      const backings = document.querySelectorAll("[data-menu-backing]");
+      for (const backing of backings) {
+        if (backing.style.getPropertyValue("--dsh-menu-anchor") === key) applyAnchorFallbackBackingRect(backing, rect);
+      }
+    }
+
+    // 菜单样式写入完成（含重试路径）后重新测量自身矩形并同步 backing；无 backing 标记时零开销。
+    function applyAnchorFallbackMenuBackings(menu) {
+      let key = "";
+      try { key = menu.style.getPropertyValue("--dsh-menu-anchor"); } catch { key = ""; }
+      if (!key) return;
+      let menuRect = null;
+      try { menuRect = menu.getBoundingClientRect(); } catch { menuRect = null; }
+      if (menuRect) applyAnchorFallbackBackingsForMenu(menu, menuRect);
     }
 
     // macOS 下 MenuSurface 还会 portal 一层不透明背景（锚点同样失效 → 0×0 或错位）。
@@ -1799,14 +1869,7 @@ window.__ModuleLoader__.load({
       for (const menu of menus) {
         if (menu.style.getPropertyValue("--dsh-menu-anchor") !== key) continue;
         const rect = menu.getBoundingClientRect();
-        if (rect.width === 0 && rect.height === 0) return;
-        setAnchorFallbackStyle(el, "position", "fixed");
-        setAnchorFallbackStyle(el, "left", rect.left + "px");
-        setAnchorFallbackStyle(el, "top", rect.top + "px");
-        setAnchorFallbackStyle(el, "width", rect.width + "px");
-        setAnchorFallbackStyle(el, "height", rect.height + "px");
-        setAnchorFallbackStyle(el, "right", "auto");
-        setAnchorFallbackStyle(el, "bottom", "auto");
+        applyAnchorFallbackBackingRect(el, rect);
         return;
       }
     }
@@ -1817,7 +1880,10 @@ window.__ModuleLoader__.load({
       if (anchorFallbackGuard.has(el)) return;
       const previous = [el.style.getPropertyValue("visibility"), el.style.getPropertyPriority("visibility")];
       anchorFallbackGuard.set(el, previous);
-      try { el.style.setProperty("visibility", "hidden", "important"); } catch { /* 忽略 */ }
+      try {
+        el.style.setProperty("visibility", "hidden", "important");
+        markAnchorFallbackStyleWrite(el);
+      } catch { /* 忽略 */ }
     }
 
     function revealAnchorFallback(el) {
@@ -1828,6 +1894,7 @@ window.__ModuleLoader__.load({
       try {
         if (previous[0] !== "" || previous[1] !== "") el.style.setProperty("visibility", previous[0], previous[1]);
         else el.style.removeProperty("visibility");
+        markAnchorFallbackStyleWrite(el);
       } catch { /* 忽略 */ }
     }
 
@@ -1847,17 +1914,22 @@ window.__ModuleLoader__.load({
       let positioned = false;
       try { positioned = applyAnchorFallbackPosition(el) === true; } catch { positioned = false; }
       if (positioned) {
+        if (anchorFallbackRetrying) anchorFallbackRetrying.delete(el);
         revealAnchorFallback(el);
         return;
       }
       const attempt = retries === undefined ? 0 : retries;
       if (attempt < 20) {
+        if (anchorFallbackRetrying && anchorFallbackRetrying.has(el)) return;
+        if (anchorFallbackRetrying) anchorFallbackRetrying.add(el);
         setTimeout(function () {
+          if (anchorFallbackRetrying) anchorFallbackRetrying.delete(el);
           if (el.isConnected) positionAnchorFallbackTarget(el, attempt + 1);
         }, 16);
         return;
       }
       // 兜底：多次仍失败就恢复可见，绝不把界面永久藏住。
+      if (anchorFallbackRetrying) anchorFallbackRetrying.delete(el);
       revealAnchorFallback(el);
     }
 
@@ -1866,24 +1938,77 @@ window.__ModuleLoader__.load({
       for (const backing of backings) applyAnchorFallbackBacking(backing);
     }
 
-    function positionAnchorFallbacks() {
-      anchorFallbackScheduled = false;
+    // 统一刷新入口：重入保护 + 单次测量定位目标与 backing，防止 Observer 写样式自激。
+    function runAnchorFallbackWork(full, pendingTargets) {
+      if (anchorFallbackInFlush) {
+        if (full) anchorFallbackPendingFull = true;
+        for (const el of pendingTargets || []) {
+          if (anchorFallbackPendingTargets.indexOf(el) === -1) anchorFallbackPendingTargets.push(el);
+        }
+        anchorFallbackFlushAgain = true;
+        ensureAnchorFallbackTimer();
+        return;
+      }
+      anchorFallbackInFlush = true;
       anchorFallbackLastSync = Date.now();
       try {
-        const targets = collectAnchorFallbackTargets();
-        for (const el of targets) positionAnchorFallbackTarget(el);
+        const targets = full ? collectAnchorFallbackTargets() : (pendingTargets || []);
+        for (const el of targets) {
+          if (!el || !el.isConnected) continue;
+          if (!full && !isAnchorFallbackCandidate(el)) continue;
+          positionAnchorFallbackTarget(el);
+        }
         positionAnchorFallbackBackings();
       } catch (error) {
         console.warn("[dsh-vscode-bridge] anchor fallback failed: " + String((error && error.message) || error));
+      } finally {
+        anchorFallbackInFlush = false;
+        if (anchorFallbackFlushAgain) {
+          anchorFallbackFlushAgain = false;
+          ensureAnchorFallbackTimer();
+        }
       }
+    }
+
+    // 首次安装/显式全量刷新：同步全量扫描一次（滚动、缩放、ResizeObserver 走 16ms 合并）。
+    function positionAnchorFallbacks() {
+      anchorFallbackScheduled = false;
+      anchorFallbackPendingFull = false;
+      anchorFallbackPendingTargets = [];
+      runAnchorFallbackWork(true, []);
     }
 
     // 用 setTimeout 而非 requestAnimationFrame：编辑器后台/未聚焦时 rAF 可能被暂停，
     // 而浮层仍需立即落位；16ms 合并且足够早，避免持续重排。
-    function scheduleAnchorFallback() {
+    function ensureAnchorFallbackTimer() {
       if (anchorFallbackScheduled) return;
       anchorFallbackScheduled = true;
-      setTimeout(positionAnchorFallbacks, 16);
+      setTimeout(function () {
+        anchorFallbackScheduled = false;
+        if (anchorFallbackInFlush) {
+          anchorFallbackFlushAgain = true;
+          ensureAnchorFallbackTimer();
+          return;
+        }
+        const full = anchorFallbackPendingFull;
+        const pending = anchorFallbackPendingTargets;
+        anchorFallbackPendingFull = false;
+        anchorFallbackPendingTargets = [];
+        runAnchorFallbackWork(full, pending);
+      }, 16);
+    }
+
+    function scheduleAnchorFallback() {
+      anchorFallbackPendingFull = true;
+      ensureAnchorFallbackTimer();
+    }
+
+    function scheduleAnchorFallbackTargets(targets) {
+      for (const el of targets || []) {
+        if (!el || anchorFallbackPendingTargets.indexOf(el) !== -1) continue;
+        anchorFallbackPendingTargets.push(el);
+      }
+      ensureAnchorFallbackTimer();
     }
 
     // 判断一个元素是否属于需要回退定位的浮层（供增量扫描使用）。
@@ -1914,50 +2039,153 @@ window.__ModuleLoader__.load({
       return targets;
     }
 
+    // 祖先链查找的层级上限：浮层容器通常就在新增节点上方数层，避免流式输出热路径无限上溯。
+    const ANCHOR_FALLBACK_ANCESTOR_MAX_DEPTH = 12;
+    // 廉价候选判定：只读内联属性/style，避免每层祖先都做整页 aria-controls 查询。
+    function isFastAnchorFallbackCandidate(el) {
+      if (readAnchorStyleValue(el, "position-anchor", "positionAnchor")) return true;
+      try {
+        if (el.hasAttribute("data-menu-material")) return true;
+        if (el.style && el.style.getPropertyValue("--dsh-menu-anchor") !== "") return true;
+      } catch { /* 忽略 */ }
+      return false;
+    }
+    // 新增节点可能只是浮层内部的内容替换（如 Permission Mode 二级 pane）：
+    // 向上找最近的候选浮层祖先，让菜单在绘制前按新尺寸重新定位。
+    function findAnchorFallbackCandidateAncestor(el) {
+      let current = el ? el.parentElement : null;
+      let depth = 0;
+      while (current && current.nodeType === 1 && depth < ANCHOR_FALLBACK_ANCESTOR_MAX_DEPTH) {
+        if (isFastAnchorFallbackCandidate(current)) return current;
+        // 带 id 的元素才可能需要 aria-controls 关联判定（整页查询成本高，仅在必要时触发）。
+        if (current.id && isAnchorFallbackCandidate(current)) return current;
+        current = current.parentElement;
+        depth += 1;
+      }
+      return null;
+    }
+
     // MutationObserver 回调（微任务，先于绘制）：
-    //  - 新增元素：同步增量定位，保证浮层第一次绘制就在正确位置（消除首帧闪烁）；
-    //  - 属性变化（display/class/aria-expanded 等）：16ms 合并后全量重算，不影响首帧。
+    //  - 新增元素：同步增量定位（含浮层内部 pane 替换时的祖先浮层）与 backing 刷新，首帧不闪；
+    //  - 属性变化命中可见候选（含 aria-controls 关联 popup）：同步定位，避免首帧闪烁；
+    //  - 容器属性变更后的子树扫描：16ms 合并定向刷新；
+    //  - 非候选元素（锚点/祖先/body/html）属性变更：16ms 合并全量刷新，兜底布局位移；
+    //  - 回退自身写的 style 直接忽略，杜绝 Observer 自激。
     function handleAnchorFallbackMutations(records) {
       const added = [];
-      const attributeTargets = [];
+      const dirtyTargets = [];
+      const syncAttributeTargets = [];
       const summary = [];
+      let needsFullRefresh = false;
+      const pushUnique = (list, el) => {
+        if (!el || list.indexOf(el) === -1) list.push(el);
+      };
+      const pushDirty = (el) => {
+        if (!el || el.nodeType !== 1) return;
+        pushUnique(dirtyTargets, el);
+      };
       for (const record of records) {
-        let addedElementCount = 0;
+        if (!record) continue;
         if (record.type === "childList") {
+          let addedElementCount = 0;
           for (const node of record.addedNodes) {
             if (node && node.nodeType === 1) {
               added.push(node);
               addedElementCount += 1;
             }
           }
-        } else if (record.target && record.target.nodeType === 1) {
-          // 已挂载元素通过 display/class/style 切换显示：同步处理该元素，
-          // 保证“首次可见”的那一帧就已经在正确位置（悬停 tips 偶发闪烁的来源）。
-          attributeTargets.push(record.target);
+          summary.push({ type: "childList", addedElementCount: addedElementCount });
+          continue;
         }
-        summary.push({ type: record.type, addedElementCount: addedElementCount });
+        if (record.type !== "attributes") continue;
+        const target = record.target && record.target.nodeType === 1 ? record.target : null;
+        if (!target) continue;
+        if (record.attributeName === "style" && anchorFallbackSelfStyle) {
+          const expected = anchorFallbackSelfStyle.get(target);
+          if (expected !== undefined) {
+            let current = "";
+            try { current = target.getAttribute("style") || ""; } catch { current = ""; }
+            // 一次定位会写多条 style，Observer 会为每条记录各产生一个 mutation record；
+            // 匹配时保留快照，避免同批次后续自身记录被误判为外部变更（重复排期）。
+            // 自身写入且无人改动：既不能触发定位，也不能触发全量/定向刷新。
+            if (isAnchorFallbackSelfStyleMutation(expected, current)) continue;
+            anchorFallbackSelfStyle.delete(target);
+          }
+        }
+        if (anchorFallbackGeometry) anchorFallbackGeometry.delete(target);
+        pushDirty(target);
+        let targetIsCandidate = false;
+        try { targetIsCandidate = isAnchorFallbackCandidate(target); } catch { targetIsCandidate = false; }
+        if (targetIsCandidate) {
+          pushUnique(syncAttributeTargets, target);
+        } else {
+          // 锚点自身、祖先容器或 body/html 属性变化会导致已打开浮层整体位移：
+          // 标记合并后的全量刷新（16ms 去重，配合几何缓存几乎无写入）。
+          needsFullRefresh = true;
+        }
+        let controls = "";
+        let expanded = "";
+        try {
+          controls = target.getAttribute("aria-controls") || "";
+          expanded = target.getAttribute("aria-expanded") || "";
+        } catch { /* 忽略 */ }
+        if (controls && expanded === "true") {
+          try {
+            const popup = document.getElementById(controls);
+            if (popup && isAnchorFallbackCandidate(popup)) {
+              pushDirty(popup);
+              pushUnique(syncAttributeTargets, popup);
+            }
+          } catch { /* 忽略 */ }
+        }
+        // 容器自身 class/style 变化可能影响其后代浮层：只做目标子树定向扫描，不扫整页。
+        if (target !== document.documentElement && target !== document.body) {
+          try {
+            for (const el of collectAnchorFallbackTargetsIn([target])) pushDirty(el);
+          } catch { /* 忽略 */ }
+        }
+        summary.push({ type: "attributes" });
       }
       const plan = planAnchorFallbackFlush(summary);
-      if (plan.sync && added.length > 0) {
+      const syncTargets = [];
+      const hasAddedElements = plan.sync && added.length > 0;
+      if (hasAddedElements) {
         try {
-          const targets = collectAnchorFallbackTargetsIn(added);
-          for (const el of targets) positionAnchorFallbackTarget(el);
-          positionAnchorFallbackBackings();
+          for (const el of collectAnchorFallbackTargetsIn(added)) pushUnique(syncTargets, el);
+          for (const node of added) {
+            const ancestor = findAnchorFallbackCandidateAncestor(node);
+            if (ancestor) pushUnique(syncTargets, ancestor);
+          }
         } catch (error) {
           console.warn("[dsh-vscode-bridge] anchor fallback (incremental) failed: " + String((error && error.message) || error));
         }
       }
-      if (attributeTargets.length > 0) {
-        try {
-          for (const target of attributeTargets) {
-            if (isAnchorFallbackCandidate(target)) positionAnchorFallbackTarget(target);
+      for (const el of syncAttributeTargets) pushUnique(syncTargets, el);
+      if (hasAddedElements || syncTargets.length > 0) {
+        if (!anchorFallbackInFlush) {
+          anchorFallbackInFlush = true;
+          anchorFallbackLastSync = Date.now();
+          try {
+            for (const el of syncTargets) positionAnchorFallbackTarget(el);
+            // 新增节点可能是单独挂载的 backing（React useEffect 晚于菜单），必须无条件刷新 backing。
+            positionAnchorFallbackBackings();
+          } catch (error) {
+            console.warn("[dsh-vscode-bridge] anchor fallback (incremental) failed: " + String((error && error.message) || error));
+          } finally {
+            anchorFallbackInFlush = false;
           }
-          positionAnchorFallbackBackings();
-        } catch (error) {
-          console.warn("[dsh-vscode-bridge] anchor fallback (attribute) failed: " + String((error && error.message) || error));
+        } else {
+          if (syncTargets.length > 0) scheduleAnchorFallbackTargets(syncTargets);
+          if (hasAddedElements) scheduleAnchorFallback();
         }
       }
-      if (plan.full) scheduleAnchorFallback();
+      const candidateDirty = [];
+      for (const target of dirtyTargets) {
+        if (syncTargets.indexOf(target) !== -1) continue;
+        if (isAnchorFallbackCandidate(target)) pushUnique(candidateDirty, target);
+      }
+      if (candidateDirty.length > 0) scheduleAnchorFallbackTargets(candidateDirty);
+      if (needsFullRefresh) scheduleAnchorFallback();
     }
 
     function installAnchorPositioningFallback() {

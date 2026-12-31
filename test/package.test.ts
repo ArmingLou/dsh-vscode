@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { normalizeConfig } from '../src/config';
 
 function pkg() {
   return JSON.parse(readFileSync(join(__dirname, '..', '..', 'package.json'), 'utf8'));
@@ -149,6 +150,36 @@ test('桥接版本与插件版本统一（一同随包发布），且卸载钩�
   assert.ok(existsSync(join(__dirname, '..', 'uninstall.js')), '构建产物应包含 out/uninstall.js');
 });
 
+test('99.0.19 全部整数数值设置项补齐 multipleOf: 1，与运行时整数校验一致', () => {
+  const p = pkg();
+  const props = p.contributes.configuration.properties;
+  const integerKeys: Array<[string, string]> = [
+    ['dsh.port', 'port'],
+    ['dsh.workspaceRootIndex', 'workspaceRootIndex'],
+    ['dsh.proxyPort', 'proxyPort'],
+    ['dsh.proxyReadyTimeoutMs', 'proxyReadyTimeoutMs'],
+    ['dsh.proxyRetryBaseDelayMs', 'proxyRetryBaseDelayMs'],
+    ['dsh.proxyRetryMaxDelayMs', 'proxyRetryMaxDelayMs'],
+    ['dsh.proxyRetryMinWakeDelayMs', 'proxyRetryMinWakeDelayMs'],
+    ['dsh.proxyExchangeTimeoutMs', 'proxyExchangeTimeoutMs'],
+    ['dsh.probeBackoffMaxMs', 'probeBackoffMaxMs'],
+  ];
+  for (const [fullKey, rawKey] of integerKeys) {
+    const prop = props[fullKey];
+    assert.ok(prop, `存在设置 ${fullKey}`);
+    assert.equal(prop.type, 'number', `${fullKey} 类型 number`);
+    assert.equal(prop.multipleOf, 1, `${fullKey} 必须声明 multipleOf: 1 与运行时整数校验一致`);
+    // 与运行时校验交叉核对：1.5 必须被 normalizeConfig 拒绝并回退默认
+    const r = normalizeConfig({ [rawKey]: 1.5 } as Record<string, unknown>);
+    assert.ok(r.errors.length >= 1, `${fullKey} 运行时必须拒绝小数 1.5`);
+  }
+  // 抖动比例允许 0..1 小数，不得误加 multipleOf: 1
+  assert.equal(props['dsh.proxyRetryJitterRatio'].multipleOf, undefined, 'proxyRetryJitterRatio 不应要求整数');
+  const jitter = normalizeConfig({ proxyRetryJitterRatio: 0.5 });
+  assert.equal(jitter.errors.length, 0, '运行时允许抖动比例为小数');
+  assert.equal(jitter.config.proxyRetryJitterRatio, 0.5);
+});
+
 test('99.0.18 代理重试/探针退避设置项：schema 默认值、约束与中英文描述齐全', () => {
   const p = pkg();
   const props = p.contributes.configuration.properties;
@@ -173,6 +204,11 @@ test('99.0.18 代理重试/探针退避设置项：schema 默认值、约束与�
     assert.equal(prop.markdownDescription, `%dsh.config.${suffix}%`, `${fullKey} 描述走本地化键`);
     assert.ok(nls[`dsh.config.${suffix}`], `package.nls.json 存在 dsh.config.${suffix}`);
     assert.ok(nlsZh[`dsh.config.${suffix}`], `package.nls.zh-cn.json 存在 dsh.config.${suffix}`);
+  }
+  // 整数值设置项必须声明 multipleOf: 1，与运行时 Number.isInteger 校验一致（配置界面不得放行小数）
+  for (const [suffix, fullKey] of expected) {
+    if (suffix === 'proxyRetryJitterRatio') continue; // 抖动比例为 0..1 有限小数，不是整数项
+    assert.equal(props[fullKey].multipleOf, 1, `${fullKey} 应声明 multipleOf: 1`);
   }
   // 毫秒项中英文描述需明确整数/minimum 1（minWake 允许 0）/最大上限
   const msKeys: Array<[string, number]> = [

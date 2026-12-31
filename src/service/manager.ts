@@ -673,6 +673,10 @@ export class ServiceManager {
   private proxyEnsureInFlight: { key: string; promise: Promise<ProxyEnsureResult> } | null = null;
   /** 最近一次成功持久化的会话 Cookie（按 authority 记忆，回调重复通知时去重防循环写盘） */
   private lastPersistedCookie: { authority: string; cookie: string } | null = null;
+  /** 会话 Cookie 持久化代次：同 authority 每次 save/clear 递增，旧 save 晚返回不得覆盖新 cookie */
+  private cookiePersistGens = new Map<string, number>();
+  /** 会话 Cookie 持久化串行队列：同 authority 的 save/clear 依次执行（clear 排在在飞 save 之后） */
+  private cookiePersistTails = new Map<string, Promise<void>>();
   /** ensureProxy 退避等待的定时器/唤醒回调与剩余时长（stopProxy/取消时清理，保证不复活） */
   private proxyRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private proxyRetryWakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2231,30 +2235,64 @@ export class ServiceManager {
     throw new Error(`Unhandled PortConflictDecision.kind: ${x as string}`);
   }
 
+  /** 读取某 authority 当前会话 Cookie 持久化代次 */
+  private currentCookiePersistGen(authority: string): number {
+    return this.cookiePersistGens.get(authority) ?? 0;
+  }
+
+  /** 递增某 authority 的会话 Cookie 持久化代次并返回新代次 */
+  private bumpCookiePersistGen(authority: string): number {
+    const gen = this.currentCookiePersistGen(authority) + 1;
+    this.cookiePersistGens.set(authority, gen);
+    return gen;
+  }
+
+  /** 将 Cookie 写入/清除任务按 authority 串行排队（前一个失败不阻塞后续任务） */
+  private enqueueCookiePersist(authority: string, task: () => Promise<void>): Promise<void> {
+    const prev = this.cookiePersistTails.get(authority) ?? Promise.resolve();
+    const next = prev.then(task, task);
+    this.cookiePersistTails.set(authority, next.then(() => undefined, () => undefined));
+    return next;
+  }
+
   /** 持久化会话 Cookie（尽力而为：失败仅记日志，不影响启动流程；同 authority 同值去重防回调循环写盘） */
   private async persistSessionCookie(cookie: string): Promise<void> {
     const store = this.deps.cookieStore;
     if (!store) return;
     const authority = `${this.opts.host}:${this.opts.port}`;
     if (this.lastPersistedCookie?.authority === authority && this.lastPersistedCookie.cookie === cookie) return;
+    const gen = this.bumpCookiePersistGen(authority);
     try {
-      await store.save(this.opts.host, this.opts.port, cookie);
-      this.lastPersistedCookie = { authority, cookie };
-      this.deps.log(`[proxy] 会话 Cookie 已持久化（${authority}，可供其他窗口/下次会话复用）`);
+      await this.enqueueCookiePersist(authority, async () => {
+        // 排队期间被更新的保存或清除取代：跳过旧值，避免覆盖新 cookie
+        if (gen !== this.currentCookiePersistGen(authority)) return;
+        await store.save(this.opts.host, this.opts.port, cookie);
+        // 写盘期间被更新的操作取代：不更新镜像/不认定本次为最新已持久化值
+        if (gen !== this.currentCookiePersistGen(authority)) return;
+        this.lastPersistedCookie = { authority, cookie };
+        this.deps.log(`[proxy] 会话 Cookie 已持久化（${authority}，可供其他窗口/下次会话复用）`);
+      });
     } catch (err) {
-      this.deps.log(`[proxy] 会话 Cookie 持久化失败: ${String(err)}`);
+      if (gen === this.currentCookiePersistGen(authority)) {
+        this.deps.log(`[proxy] 会话 Cookie 持久化失败: ${String(err)}`);
+      }
     }
   }
 
-  /** 清除持久化会话 Cookie（尽力而为：探测 401/实例失联即视为失效） */
+  /** 清除持久化会话 Cookie（尽力而为：探测 401/实例失联即视为失效；排在在飞 save 之后并使之失效） */
   private async forgetSessionCookie(): Promise<void> {
     const store = this.deps.cookieStore;
     if (!store) return;
     const authority = `${this.opts.host}:${this.opts.port}`;
+    // 先同步递增代次并清镜像：队列中尚未执行的旧 save 会被跳过，后续同值 save 也不会被去重误吞
+    const gen = this.bumpCookiePersistGen(authority);
+    if (this.lastPersistedCookie?.authority === authority) this.lastPersistedCookie = null;
     try {
-      await store.clear(this.opts.host, this.opts.port);
-      if (this.lastPersistedCookie?.authority === authority) this.lastPersistedCookie = null;
-      this.deps.log(`[proxy] 已清除持久化会话 Cookie（${authority}）`);
+      await this.enqueueCookiePersist(authority, async () => {
+        await store.clear(this.opts.host, this.opts.port);
+        if (gen === this.currentCookiePersistGen(authority)) this.lastPersistedCookie = null;
+        this.deps.log(`[proxy] 已清除持久化会话 Cookie（${authority}）`);
+      });
     } catch (err) {
       this.deps.log(`[proxy] 清除持久化会话 Cookie 失败: ${String(err)}`);
     }

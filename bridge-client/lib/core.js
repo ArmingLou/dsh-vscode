@@ -1204,3 +1204,36 @@ export function isUsableAnchorRect(rect) {
   const height = Number(rect.height);
   return width > 0 && height > 0;
 }
+
+/**
+ * 判断一次 style 属性 mutation 是否正好等于回退自身刚写完的快照。
+ * expected 为 undefined 表示不是回退写入；current 与 expected 完全相等时才可忽略。
+ * 外部（React 等）在回退写入后又改了 style 时 current 会不同，必须按外部变化处理。
+ */
+export function isAnchorFallbackSelfStyleMutation(expected, current) {
+  if (typeof expected !== 'string') return false;
+  return (typeof current === 'string' ? current : '') === expected;
+}
+
+/**
+ * 判断两次锚点回退定位的几何输入是否可视为相同（阈值 0.5px，容忍亚像素抖动）。
+ * 用于跳过几何未变化时的重复样式写入：二级菜单只是替换 pane 内容但尺寸不变时，
+ * 不应产生任何 style mutation；尺寸变化（78→198）则必须触发重定位。
+ * @param a 上一次缓存的几何对象；b 本次几何对象。
+ * @param tolerance 允许的数值差（px），默认 0.5。
+ */
+export function isSameAnchorFallbackGeometry(a, b, tolerance) {
+  if (!a || !b) return false;
+  const limit = typeof tolerance === 'number' && tolerance >= 0 ? tolerance : 0.5;
+  const keys = [
+    'anchorLeft', 'anchorTop', 'anchorRight', 'anchorBottom',
+    'popupWidth', 'popupHeight', 'viewportWidth', 'viewportHeight', 'minWidth',
+  ];
+  for (const key of keys) {
+    const x = Number(a[key]);
+    const y = Number(b[key]);
+    if (!isFinite(x) || !isFinite(y)) return false;
+    if (Math.abs(x - y) > limit) return false;
+  }
+  return true;
+}

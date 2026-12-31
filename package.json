@@ -2,7 +2,7 @@
   "name": "dsh-vscode-panel",
   "displayName": "DSH",
   "description": "在 VS Code 侧边栏中使用 DeepSeek Harness（DSH）网页界面",
-  "version": "99.0.18",
+  "version": "99.0.20",
   "publisher": "Fengze233",
   "icon": "assets/icon.png",
   "license": "MIT",
@@ -178,6 +178,7 @@
           "default": 3080,
           "minimum": 0,
           "maximum": 65535,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.port%"
         },
         "dsh.autoStart": {
@@ -207,6 +208,7 @@
           "type": "number",
           "default": 0,
           "minimum": 0,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.workspaceRootIndex%"
         },
         "dsh.bridge.silenceWarning": {
@@ -266,6 +268,7 @@
           "default": 0,
           "minimum": 0,
           "maximum": 65535,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.proxyPort%"
         },
         "dsh.bridge.workspaceSwitch": {
@@ -298,6 +301,7 @@
           "default": 60000,
           "minimum": 1,
           "maximum": 3600000,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.proxyReadyTimeoutMs%"
         },
         "dsh.proxyRetryBaseDelayMs": {
@@ -305,6 +309,7 @@
           "default": 250,
           "minimum": 1,
           "maximum": 600000,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.proxyRetryBaseDelayMs%"
         },
         "dsh.proxyRetryMaxDelayMs": {
@@ -312,6 +317,7 @@
           "default": 4000,
           "minimum": 1,
           "maximum": 600000,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.proxyRetryMaxDelayMs%"
         },
         "dsh.proxyRetryJitterRatio": {
@@ -326,6 +332,7 @@
           "default": 250,
           "minimum": 0,
           "maximum": 600000,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.proxyRetryMinWakeDelayMs%"
         },
         "dsh.proxyExchangeTimeoutMs": {
@@ -333,6 +340,7 @@
           "default": 5000,
           "minimum": 1,
           "maximum": 600000,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.proxyExchangeTimeoutMs%"
         },
         "dsh.probeBackoffMaxMs": {
@@ -340,6 +348,7 @@
           "default": 2000,
           "minimum": 1,
           "maximum": 600000,
+          "multipleOf": 1,
           "markdownDescription": "%dsh.config.probeBackoffMaxMs%"
         }
       }

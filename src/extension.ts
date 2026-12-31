@@ -8,6 +8,7 @@ import { readConfig, normalizeExternalToken, type DshConfig } from './config';
 import { probeService } from './service/detect';
 import { createProcessRunner, findInPath, resolveLoginShellPath, mergePath, findInPathPosix, scanCommonDshLocations, defaultExecSync, type ResolveResult } from './service/process';
 import { ServiceManager, type ManagerOptions, type SessionCookieStore, type LastTokenStore, type OwnerPidStore } from './service/manager';
+import { createSerializedSessionCookieStore } from './service/cookie-store';
 import { FileUsersLeaseStore } from './service/users-leases';
 import { DshPanelProvider } from './panel/provider';
 import { StatusBarController } from './statusbar';
@@ -512,7 +513,7 @@ export function activate(context: vscode.ExtensionContext): void {
    * secret（~/.dsh/.credentials.yaml）签名，同一 authority 的 Cookie 跨 dsh 重启/
    * 跨实例有效——持久化后，其他窗口/下次会话在拿不到外来实例令牌时也能复用该实例。
    */
-  const cookieStore: SessionCookieStore = {
+  const cookieStore: SessionCookieStore = createSerializedSessionCookieStore({
     load: (host, port) => context.globalState.get<string>(proxyCookieKey(host, port)) ?? null,
     save: async (host, port, cookie) => {
       await context.globalState.update(proxyCookieKey(host, port), cookie);
@@ -520,7 +521,7 @@ export function activate(context: vscode.ExtensionContext): void {
     clear: async (host, port) => {
       await context.globalState.update(proxyCookieKey(host, port), undefined);
     },
-  };
+  });
 
   /** globalState 键：持久化最后一次启动令牌（按 authority 分键，跨窗口共享，与 Cookie 同构） */
   const lastLaunchTokenKey = (host: string, port: number): string => `dsh.lastLaunchToken@${host}:${port}`;
